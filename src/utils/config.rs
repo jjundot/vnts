@@ -637,6 +637,7 @@ key = "key.pem"
 # outbound_mbps = 100
 # public_interfaces = ["eth0"] # Windows 可填 "Ethernet"
 # safety_percent = 10
+# load_hold_seconds = 30 # 近期公网负载高水位保留窗口，范围 5-300 秒
 
 # IKEv2/IPsec 接入（可选；启用后通常需要管理员/root权限绑定 500/4500）
 # [ikev2]

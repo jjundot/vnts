@@ -18,6 +18,8 @@ pub struct BandwidthConfig {
     pub outbound_mbps: u64,
     pub public_interfaces: Vec<String>,
     pub safety_percent: u64,
+    /// Keep recent interface peaks charged while deciding whether to admit work.
+    pub load_hold_seconds: u64,
 }
 
 impl Default for BandwidthConfig {
@@ -29,6 +31,7 @@ impl Default for BandwidthConfig {
             outbound_mbps: 0,
             public_interfaces: vec![],
             safety_percent: 10,
+            load_hold_seconds: 30,
         }
     }
 }
@@ -38,6 +41,10 @@ impl BandwidthConfig {
         anyhow::ensure!(
             self.safety_percent < 100,
             "bandwidth.safety_percent must be < 100"
+        );
+        anyhow::ensure!(
+            (5..=300).contains(&self.load_hold_seconds),
+            "bandwidth.load_hold_seconds must be between 5 and 300"
         );
         if self.enabled {
             anyhow::ensure!(
@@ -108,6 +115,7 @@ struct State {
     config: BandwidthConfig,
     instance: Vec<u8>,
     rate: Rate,
+    recent_rates: VecDeque<(Instant, Rate)>,
     sampled: Option<Instant>,
     clients: HashMap<(String, Ipv4Addr), Rate>,
     reservations: VecDeque<Reservation>,
@@ -115,6 +123,39 @@ struct State {
     egress: HashMap<(String, Ipv4Addr), (Vec<u8>, u64)>,
     epochs: HashMap<ClientKey, u64>,
     source_permit: Option<(ClientKey, String, Instant)>,
+}
+
+impl State {
+    fn expire_load_samples(&mut self, now: Instant) {
+        let hold = Duration::from_secs(self.config.load_hold_seconds);
+        while self
+            .recent_rates
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= hold)
+        {
+            self.recent_rates.pop_front();
+        }
+    }
+
+    fn record_load(&mut self, rate: Rate, now: Instant) {
+        self.rate = if self.sampled.is_none() {
+            rate
+        } else {
+            smooth(self.rate, rate)
+        };
+        self.expire_load_samples(now);
+        self.recent_rates.push_back((now, rate));
+        self.sampled = Some(now);
+    }
+
+    fn admission_load(&self) -> Rate {
+        self.recent_rates
+            .iter()
+            .fold(self.rate, |load, (_, sample)| Rate {
+                up: load.up.max(sample.up),
+                down: load.down.max(sample.down),
+            })
+    }
 }
 
 #[derive(Clone)]
@@ -126,6 +167,7 @@ impl BandwidthMonitor {
             config: BandwidthConfig::default(),
             instance,
             rate: Rate::default(),
+            recent_rates: VecDeque::new(),
             sampled: None,
             clients: HashMap::new(),
             reservations: VecDeque::new(),
@@ -186,12 +228,10 @@ impl BandwidthMonitor {
                 }
                 if let Some((at, old)) = previous {
                     let elapsed = now.duration_since(at).as_secs_f64();
-                    if let Some(rate) = delta(total, old, elapsed) {
-                        state.rate = if state.sampled.is_none() {
-                            rate
-                        } else {
-                            smooth(state.rate, rate)
-                        };
+                    // A long gap averages away bursts. Wait for a new short
+                    // interval before admitting migrations again.
+                    if let Some(rate) = delta(total, old, elapsed).filter(|_| elapsed <= 5.0) {
+                        state.record_load(rate, now);
                         let mut clients = HashMap::new();
                         for (key, total) in &totals {
                             let value = client_previous
@@ -204,7 +244,6 @@ impl BandwidthMonitor {
                             );
                         }
                         state.clients = clients;
-                        state.sampled = Some(now);
                     } else {
                         state.sampled = None;
                     }
@@ -241,6 +280,7 @@ impl BandwidthMonitor {
 
     fn handle_at(&self, key: ClientKey, request: Request, now: Instant) -> Response {
         let mut state = self.0.lock();
+        state.expire_load_samples(now);
         state.reservations.retain(|r| now < r.deadline);
         if state
             .source_permit
@@ -396,6 +436,19 @@ impl BandwidthMonitor {
                         if state.reservations[index].committed {
                             result = "committed";
                         } else if state.reservations[index].approved && fresh(&state, now) {
+                            // Existing clients (including clients without any
+                            // alternative server) may have grown since approval.
+                            // Exclude only this grant to avoid charging it twice.
+                            let room = available_excluding(&state, Some(index));
+                            let budget = state.reservations[index].budget;
+                            if !fits(room.up, budget.up) || !fits(room.down, budget.down) {
+                                state.reservations.remove(index);
+                                log::info!(
+                                    "bandwidth admission rejected before commit: load changed id={id}"
+                                );
+                                result = "rejected";
+                                return response(&state, &route_key, result, response_id, now);
+                            }
                             let reservation = &mut state.reservations[index];
                             reservation.committed = true;
                             reservation.deadline = now + Duration::from_secs(90);
@@ -423,28 +476,38 @@ impl BandwidthMonitor {
                 }
             }
         }
-        let available = available(&state);
-        let client = state.clients.get(&route_key).copied().unwrap_or_default();
-        Response {
-            result: result.into(),
-            id: response_id,
-            status: Status {
-                version: VERSION,
-                instance: state.instance.clone(),
-                automatic: state.config.automatic,
-                fresh: fresh(&state, now),
-                inbound_capacity_bps: state.config.inbound_mbps * 1_000_000,
-                outbound_capacity_bps: state.config.outbound_mbps * 1_000_000,
-                inbound_bps: state.rate.up,
-                outbound_bps: state.rate.down,
-                inbound_available_bps: available.up,
-                outbound_available_bps: available.down,
-                client_upload_bps: client.up,
-                client_download_bps: client.down,
-                egress_epoch: state.egress.get(&route_key).map_or(0, |(_, epoch)| *epoch),
-                pending: state.reservations.len(),
-            },
-        }
+        response(&state, &route_key, result, response_id, now)
+    }
+}
+
+fn response(
+    state: &State,
+    route_key: &(String, Ipv4Addr),
+    result: &str,
+    response_id: String,
+    now: Instant,
+) -> Response {
+    let available = available(state);
+    let client = state.clients.get(route_key).copied().unwrap_or_default();
+    Response {
+        result: result.into(),
+        id: response_id,
+        status: Status {
+            version: VERSION,
+            instance: state.instance.clone(),
+            automatic: state.config.automatic,
+            fresh: fresh(state, now),
+            inbound_capacity_bps: state.config.inbound_mbps * 1_000_000,
+            outbound_capacity_bps: state.config.outbound_mbps * 1_000_000,
+            inbound_bps: state.rate.up,
+            outbound_bps: state.rate.down,
+            inbound_available_bps: available.up,
+            outbound_available_bps: available.down,
+            client_upload_bps: client.up,
+            client_download_bps: client.down,
+            egress_epoch: state.egress.get(route_key).map_or(0, |(_, epoch)| *epoch),
+            pending: state.reservations.len(),
+        },
     }
 }
 
@@ -459,8 +522,17 @@ fn fits(available: u64, demand: u64) -> bool {
 }
 
 fn available(state: &State) -> Rate {
-    let mut used = state.rate;
-    for reservation in state.reservations.iter().filter(|r| r.approved) {
+    available_excluding(state, None)
+}
+
+fn available_excluding(state: &State, excluded: Option<usize>) -> Rate {
+    // Real interface traffic is the common baseline. Do not subtract fixed
+    // clients, or assign a hard quota according to their server count.
+    let mut used = state.admission_load();
+    for (index, reservation) in state.reservations.iter().enumerate() {
+        if !reservation.approved || excluded == Some(index) {
+            continue;
+        }
         let actual = state
             .clients
             .get(&(reservation.key.network.clone(), reservation.key.ip))
@@ -590,6 +662,7 @@ mod tests {
             outbound_mbps: 20,
             public_interfaces: vec!["eth0".into()],
             safety_percent: 0,
+            load_hold_seconds: 30,
         };
         state.sampled = Some(now);
         drop(state);
@@ -604,6 +677,210 @@ mod tests {
             select_egress: down > 0,
         }
     }
+
+    #[test]
+    fn fixed_background_counts_even_without_any_migration_requests() {
+        let now = Instant::now();
+        let monitor = monitor(now);
+        monitor.0.lock().record_load(
+            Rate {
+                up: 80_000_000,
+                down: 15_000_000,
+            },
+            now,
+        );
+        // The fixed/background users never call the migration API. Their
+        // interface usage still reduces both independently supplied capacities.
+        let status = monitor.handle_at(key(2), Request::Status, now).status;
+        assert_eq!(status.inbound_available_bps, 20_000_000);
+        assert_eq!(status.outbound_available_bps, 5_000_000);
+        assert_eq!(
+            monitor
+                .handle_at(key(2), reserve("incoming", 15_000_000, 0), now)
+                .result,
+            "queued"
+        );
+    }
+
+    #[test]
+    fn background_peak_blocks_admission_immediately_and_recovers_after_hold() {
+        let now = Instant::now();
+        let monitor = monitor(now);
+        monitor.0.lock().record_load(Rate::default(), now);
+        monitor.0.lock().record_load(
+            Rate {
+                up: 90_000_000,
+                down: 0,
+            },
+            now + Duration::from_secs(1),
+        );
+        let response = monitor.handle_at(key(2), Request::Status, now + Duration::from_secs(1));
+        assert_eq!(response.status.inbound_bps, 22_500_000);
+        assert_eq!(response.status.inbound_available_bps, 10_000_000);
+        // A short idle period cannot invite work back into a recent burst.
+        for second in 2..=31 {
+            let at = now + Duration::from_secs(second);
+            monitor.0.lock().record_load(Rate::default(), at);
+            let status = monitor.handle_at(key(2), Request::Status, at).status;
+            if second < 31 {
+                assert_eq!(status.inbound_available_bps, 10_000_000);
+            } else {
+                assert!(status.inbound_available_bps > 99_000_000);
+            }
+            assert_eq!(status.outbound_available_bps, 20_000_000);
+        }
+    }
+
+    #[test]
+    fn background_growth_between_approval_and_commit_revokes_only_the_grant() {
+        for rate in [
+            Rate {
+                up: 90_000_000,
+                down: 0,
+            },
+            Rate {
+                up: 0,
+                down: 19_000_000,
+            },
+        ] {
+            let now = Instant::now();
+            let monitor = monitor(now);
+            assert_eq!(
+                monitor
+                    .handle_at(key(2), reserve("incoming", 10_000_000, 2_000_000), now)
+                    .result,
+                "approved"
+            );
+            let later = now + Duration::from_secs(1);
+            monitor.0.lock().record_load(rate, later);
+            assert_eq!(
+                monitor
+                    .handle_at(
+                        key(2),
+                        Request::Commit {
+                            id: "incoming".into()
+                        },
+                        later
+                    )
+                    .result,
+                "rejected"
+            );
+            assert_eq!(monitor.egress_epoch("test", key(2).ip), 0);
+            assert!(monitor.0.lock().reservations.is_empty());
+        }
+    }
+
+    #[test]
+    fn another_clients_growth_cannot_release_committed_reservation() {
+        let now = Instant::now();
+        let monitor = monitor(now);
+        monitor.0.lock().record_load(
+            Rate {
+                up: 40_000_000,
+                down: 0,
+            },
+            now,
+        );
+        assert_eq!(
+            monitor
+                .handle_at(key(2), reserve("incoming", 30_000_000, 0), now)
+                .result,
+            "approved"
+        );
+        assert_eq!(
+            monitor
+                .handle_at(
+                    key(2),
+                    Request::Commit {
+                        id: "incoming".into()
+                    },
+                    now
+                )
+                .result,
+            "committed"
+        );
+        {
+            let mut state = monitor.0.lock();
+            state.record_load(
+                Rate {
+                    up: 46_000_000,
+                    down: 0,
+                },
+                now + Duration::from_secs(1),
+            );
+            state.clients.insert(
+                ("test".into(), key(3).ip),
+                Rate {
+                    up: 6_000_000,
+                    down: 0,
+                },
+            );
+        }
+        let status = monitor
+            .handle_at(key(2), Request::Status, now + Duration::from_secs(1))
+            .status;
+        assert_eq!(status.inbound_available_bps, 24_000_000);
+    }
+
+    #[test]
+    fn traffic_growth_after_commit_does_not_undo_a_live_route() {
+        let now = Instant::now();
+        let monitor = monitor(now);
+        assert_eq!(
+            monitor
+                .handle_at(key(2), reserve("incoming", 0, 2_000_000), now)
+                .result,
+            "approved"
+        );
+        assert_eq!(
+            monitor
+                .handle_at(
+                    key(2),
+                    Request::Commit {
+                        id: "incoming".into()
+                    },
+                    now
+                )
+                .result,
+            "committed"
+        );
+        let later = now + Duration::from_secs(1);
+        monitor.0.lock().record_load(
+            Rate {
+                up: 0,
+                down: 20_000_000,
+            },
+            later,
+        );
+        let response = monitor.handle_at(
+            key(2),
+            Request::Commit {
+                id: "incoming".into(),
+            },
+            later,
+        );
+        assert_eq!(response.result, "committed");
+        assert_eq!(response.status.outbound_available_bps, 0);
+        assert_eq!(monitor.egress_epoch("test", key(2).ip), 1);
+    }
+
+    #[test]
+    fn existing_config_defaults_to_a_bounded_load_hold_window() {
+        let mut config: BandwidthConfig = serde_json::from_str(
+            r#"{"enabled":true,"inbound_mbps":100,"outbound_mbps":20,"public_interfaces":["eth0"]}"#,
+        ).unwrap();
+        assert_eq!(config.load_hold_seconds, 30);
+        assert!(config.validate().is_ok());
+        for seconds in [0, 4, 301, u64::MAX] {
+            config.load_hold_seconds = seconds;
+            assert!(config.validate().is_err());
+        }
+        for seconds in [5, 300] {
+            config.load_hold_seconds = seconds;
+            assert!(config.validate().is_ok());
+        }
+    }
+
     #[test]
     fn directions_are_independent_and_admission_is_atomic() {
         let now = Instant::now();
