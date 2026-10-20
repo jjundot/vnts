@@ -74,7 +74,7 @@ impl DeviceSender {
         }
     }
 
-    fn same_instance(&self, client_instance_id: &[u8]) -> bool {
+    pub(crate) fn same_instance(&self, client_instance_id: &[u8]) -> bool {
         !client_instance_id.is_empty()
             && self.inner.lock().client_instance_id.as_slice() == client_instance_id
     }
@@ -1127,6 +1127,10 @@ impl NetworkState {
         list
     }
 
+    pub fn client_data_version(&self) -> u64 {
+        self.lease_state.lock().data_version
+    }
+
     pub fn changed_client_simple_list(
         &self,
         exclude_ip: Ipv4Addr,
@@ -1551,11 +1555,11 @@ impl NetworkStateInner {
                         key_sign: reg_req.key_sign,
                         latency_ms: None,
                         traffic_stats: Arc::new(TrafficStats::new()),
-                advertised_subnets: advertised_subnets.clone(),
-                ikev2_input_routes: Vec::new(),
-                wireguard_input_routes: Vec::new(),
-                wireguard_dns: Vec::new(),
-                subnet_advertisement_active,
+                        advertised_subnets: advertised_subnets.clone(),
+                        ikev2_input_routes: Vec::new(),
+                        wireguard_input_routes: Vec::new(),
+                        wireguard_dns: Vec::new(),
+                        subnet_advertisement_active,
                     }
                 };
                 self.add_device(entry);

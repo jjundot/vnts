@@ -40,6 +40,7 @@ struct PeerServerInfoInner {
     connection: Option<quinn::Connection>,
     connected: bool,
     is_outbound: bool,
+    discovery_fingerprint: u64,
 }
 
 impl PeerServerInfo {
@@ -52,6 +53,7 @@ impl PeerServerInfo {
                 connection: None,
                 connected: false,
                 is_outbound,
+                discovery_fingerprint: 0,
             })),
         }
     }
@@ -127,6 +129,7 @@ impl PeerServerInfo {
 pub struct IpRouteInfo {
     pub peer_info: Arc<PeerServerInfo>,
     pub client_latency_ms: u32,
+    pub egress_epoch: u64,
     pub advertised_subnets: Vec<ipnet::Ipv4Net>,
     pub client_type: crate::server::control_server::db::ClientType,
 }
@@ -140,11 +143,13 @@ impl IpRouteInfo {
 
 pub struct PeerServerManager {
     token_hash: String,
+    bandwidth: Arc<parking_lot::RwLock<Option<crate::bandwidth::BandwidthMonitor>>>,
     network_state_provider: NetworkStateProvider,
     peer_servers: Arc<parking_lot::RwLock<Vec<Arc<PeerServerInfo>>>>,
     // network_code -> (ip -> 路由列表)，按延迟排序取 top N
     ip_to_routes: Arc<NetworkRouteMap>,
     outbound_tasks: Arc<DashMap<String, OutboundTask>>,
+    discovery_version: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl PeerServerManager {
@@ -155,11 +160,22 @@ impl PeerServerManager {
 
         Self {
             token_hash,
+            bandwidth: Arc::new(parking_lot::RwLock::new(None)),
             network_state_provider,
             peer_servers: Arc::new(parking_lot::RwLock::new(Vec::new())),
             ip_to_routes: Arc::new(DashMap::new()),
             outbound_tasks: Arc::new(DashMap::new()),
+            discovery_version: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         }
+    }
+
+    pub fn client_discovery_version(&self) -> u64 {
+        self.discovery_version
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set_bandwidth(&self, monitor: crate::bandwidth::BandwidthMonitor) {
+        *self.bandwidth.write() = Some(monitor);
     }
 
     pub async fn start_server(
@@ -383,6 +399,14 @@ impl PeerServerManager {
         });
 
         Ok(())
+    }
+
+    /// Retain both task ownership and its cancellation sender for a configured
+    /// peer, including when database persistence is disabled.
+    pub fn start_configured_peer(self: Arc<Self>, peer_addr: String) {
+        self.outbound_tasks
+            .entry(peer_addr.clone())
+            .or_insert_with(|| self.clone().connect_to_peer(peer_addr));
     }
 
     /// 连接到对端，断线后自动重连
@@ -654,6 +678,24 @@ impl PeerServerManager {
         network_codes: &mut std::collections::HashSet<String>,
         res: ServerClientInfoResponse,
     ) {
+        use std::hash::{Hash, Hasher};
+        let mut topology = res
+            .networks
+            .iter()
+            .map(|network| {
+                let mut clients = network
+                    .clients
+                    .iter()
+                    .map(|client| (client.ip, client.client_type))
+                    .collect::<Vec<_>>();
+                clients.sort_unstable();
+                (network.network_code.clone(), clients)
+            })
+            .collect::<Vec<_>>();
+        topology.sort_unstable();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        topology.hash(&mut hasher);
+        let fingerprint = hasher.finish();
         for net_info in res.networks {
             let network_code = net_info.network_code.clone();
             network_codes.insert(network_code.clone());
@@ -694,6 +736,7 @@ impl PeerServerManager {
                 let route_info = IpRouteInfo {
                     peer_info: peer_info.clone(),
                     client_latency_ms: client.latency_ms,
+                    egress_epoch: client.egress_epoch,
                     advertised_subnets,
                     client_type,
                 };
@@ -706,12 +749,15 @@ impl PeerServerManager {
                             .find(|r| Arc::ptr_eq(&r.peer_info, peer_info))
                         {
                             existing.client_latency_ms = client.latency_ms;
+                            existing.egress_epoch = client.egress_epoch;
                             existing.advertised_subnets = route_info.advertised_subnets.clone();
                             existing.client_type = route_info.client_type;
                         } else {
                             routes.push(route_info.clone());
                         }
-                        routes.sort_by_key(|r| r.total_latency());
+                        routes.sort_by_key(|r| {
+                            (std::cmp::Reverse(r.egress_epoch), r.total_latency())
+                        });
                         routes.truncate(MAX_ROUTES_PER_IP);
                     })
                     .or_insert_with(|| vec![route_info]);
@@ -726,6 +772,13 @@ impl PeerServerManager {
             });
         }
 
+        let mut peer = peer_info.inner.write();
+        if peer.discovery_fingerprint != fingerprint {
+            peer.discovery_fingerprint = fingerprint;
+            self.discovery_version
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        drop(peer);
         log::debug!("Updated network routes from peer: {}", peer_info.get_addr());
     }
 
@@ -746,6 +799,8 @@ impl PeerServerManager {
                 });
             }
         }
+        self.discovery_version
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         log::debug!("Cleaned up routes for peer: {}", peer_info.get_addr());
     }
 
@@ -757,6 +812,8 @@ impl PeerServerManager {
             });
             !ip_map.is_empty()
         });
+        self.discovery_version
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         log::debug!("Cleaned up all routes for peer: {}", peer_info.get_addr());
     }
 
@@ -800,6 +857,11 @@ impl PeerServerManager {
 
                         ClientLatencyInfo {
                             ip: u32::from(ip),
+                            egress_epoch: self
+                                .bandwidth
+                                .read()
+                                .as_ref()
+                                .map_or(0, |monitor| monitor.egress_epoch(&network_code, ip)),
                             latency_ms,
                             advertised_subnets: state
                                 .get_device_entry_by_ip(ip)
@@ -1170,6 +1232,29 @@ impl PeerServerManager {
                 false
             };
 
+        let local_epoch = self
+            .bandwidth
+            .read()
+            .as_ref()
+            .map_or(0, |monitor| monitor.egress_epoch(network_code, target_ip));
+        let selected = self.ip_to_routes.get(network_code).and_then(|map| {
+            map.get(&target_ip).and_then(|routes| {
+                routes
+                    .iter()
+                    .filter(|r| r.peer_info.is_connected() && r.egress_epoch > local_epoch)
+                    .max_by_key(|r| r.egress_epoch)
+                    .cloned()
+            })
+        });
+        if let Some(selected) = selected {
+            return self
+                .forward_to_peer(&selected.peer_info, network_code.to_owned(), data)
+                .await;
+        }
+        if local_epoch > 0 && local_has_client {
+            return false;
+        }
+
         if let Some((peer_info, remote_latency, local_latency)) =
             self.find_best_route(network_code, target_ip)
         {
@@ -1280,10 +1365,12 @@ impl Clone for PeerServerManager {
     fn clone(&self) -> Self {
         Self {
             token_hash: self.token_hash.clone(),
+            bandwidth: self.bandwidth.clone(),
             network_state_provider: self.network_state_provider.clone(),
             peer_servers: self.peer_servers.clone(),
             ip_to_routes: self.ip_to_routes.clone(),
             outbound_tasks: self.outbound_tasks.clone(),
+            discovery_version: self.discovery_version.clone(),
         }
     }
 }
@@ -1364,6 +1451,28 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn configured_peer_task_survives_the_initial_call_and_stops_explicitly() {
+        let manager = Arc::new(manager());
+        let address = "127.0.0.1:9".to_string();
+        manager.clone().start_configured_peer(address.clone());
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !manager
+                .outbound_tasks
+                .get(&address)
+                .unwrap()
+                .0
+                .is_finished()
+        );
+        let (_, (handle, stop)) = manager.outbound_tasks.remove(&address).unwrap();
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[test]
     fn subnet_snapshot_keeps_overlaps_and_assigns_duplicates_to_smallest_ip() {
         let mut by_ip = std::collections::BTreeMap::new();
@@ -1410,12 +1519,14 @@ mod tests {
             vec![
                 IpRouteInfo {
                     peer_info: removed_peer.clone(),
+                    egress_epoch: 0,
                     client_latency_ms: 10,
                     advertised_subnets: Vec::new(),
                     client_type: crate::server::control_server::db::ClientType::Vnt,
                 },
                 IpRouteInfo {
                     peer_info: retained_peer.clone(),
+                    egress_epoch: 0,
                     client_latency_ms: 20,
                     advertised_subnets: Vec::new(),
                     client_type: crate::server::control_server::db::ClientType::Vnt,
@@ -1441,6 +1552,7 @@ mod tests {
             Ipv4Addr::new(10, 0, 0, 2),
             vec![IpRouteInfo {
                 peer_info: removed_peer.clone(),
+                egress_epoch: 0,
                 client_latency_ms: 10,
                 advertised_subnets: Vec::new(),
                 client_type: crate::server::control_server::db::ClientType::Vnt,
@@ -1557,6 +1669,47 @@ mod tests {
             .expect("forwarded packet");
         assert_eq!(received, forwarded_packet);
 
+        // An admitted egress must override the old RTT preference. Use the
+        // authenticated QUIC connection above to verify actual delivery.
+        let peer = Arc::new(PeerServerInfo::new(server_addr.to_string(), true));
+        let (peer_tx, _peer_rx) = tokio::sync::mpsc::channel(4);
+        peer.set_connected(peer_tx, connection.clone());
+        peer.update_latency(10_000);
+        let routes = Arc::new(DashMap::new());
+        routes.insert(
+            target_ip,
+            vec![IpRouteInfo {
+                peer_info: peer.clone(),
+                egress_epoch: 0,
+                client_latency_ms: 10_000,
+                advertised_subnets: vec![],
+                client_type: crate::server::control_server::db::ClientType::Vnt,
+            }],
+        );
+        manager.ip_to_routes.insert("net-a".into(), routes.clone());
+        assert!(
+            !manager
+                .forward_with_best_route("net-a", target_ip, forwarded_packet.clone())
+                .await
+        );
+        routes.get_mut(&target_ip).unwrap()[0].egress_epoch = 7;
+        assert!(
+            manager
+                .forward_with_best_route("net-a", target_ip, forwarded_packet.clone())
+                .await
+        );
+        let received = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, forwarded_packet);
+        peer.set_disconnected();
+        assert!(
+            !manager
+                .forward_with_best_route("net-a", target_ip, forwarded_packet.clone())
+                .await
+        );
+
         connection.close(0u32.into(), b"test complete");
         endpoint.close(0u32.into(), b"test complete");
     }
@@ -1577,6 +1730,7 @@ mod tests {
                         clients: vec![crate::protocol::server_message::ClientLatencyInfo {
                             ip: ip.into(),
                             latency_ms: 10,
+                            egress_epoch: 0,
                             advertised_subnets: Vec::new(),
                             client_type: crate::protocol::server_message::ClientType::Ikev2 as i32,
                         }],
@@ -1590,5 +1744,37 @@ mod tests {
             route[0].client_type,
             crate::server::control_server::db::ClientType::Ikev2
         );
+    }
+
+    #[tokio::test]
+    async fn client_discovery_changes_only_for_membership_or_type_changes() {
+        let manager = manager();
+        let peer = Arc::new(PeerServerInfo::new("127.0.0.1:40001".into(), true));
+        let mut codes = std::collections::HashSet::new();
+        let mut response = crate::protocol::server_message::ServerClientInfoResponse {
+            networks: vec![crate::protocol::server_message::NetworkInfo {
+                network_code: "discovery".into(),
+                clients: vec![crate::protocol::server_message::ClientLatencyInfo {
+                    ip: u32::from(Ipv4Addr::new(10, 44, 0, 9)),
+                    latency_ms: 1,
+                    ..Default::default()
+                }],
+            }],
+        };
+        manager
+            .handle_client_info_response(&peer, &mut codes, response.clone())
+            .await;
+        let version = manager.client_discovery_version();
+        response.networks[0].clients[0].latency_ms = 100;
+        response.networks[0].clients[0].egress_epoch = 12;
+        manager
+            .handle_client_info_response(&peer, &mut codes, response.clone())
+            .await;
+        assert_eq!(manager.client_discovery_version(), version);
+        response.networks[0].clients[0].ip += 1;
+        manager
+            .handle_client_info_response(&peer, &mut codes, response)
+            .await;
+        assert!(manager.client_discovery_version() > version);
     }
 }

@@ -49,6 +49,7 @@ message ClientLatencyInfo {
   uint32 latency_ms = 2; // 客户端到本服务器的延迟（毫秒），目前用默认值
   repeated ServerIpv4Subnet advertised_subnets = 3;
   ClientType client_type = 4;
+  uint64 egress_epoch = 5;
 }
 
 message ServerIpv4Subnet {

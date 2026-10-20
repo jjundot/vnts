@@ -259,9 +259,23 @@ impl ControlHandler {
                     return Ok(());
                 }
                 let data_version = u64::from_be_bytes(packet.payload()[8..].try_into()?);
-                if (session.allow_ikev2 || session.allow_wireguard)
-                    && let Some(peer_manager) = self.control_service.get_peer_manager()
-                {
+                if let Some(peer_manager) = self.control_service.get_peer_manager() {
+                    use std::hash::{Hash, Hasher};
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    (
+                        session.network_state.client_data_version(),
+                        peer_manager.client_discovery_version(),
+                        session.ip,
+                        session.allow_ikev2,
+                        session.allow_wireguard,
+                    )
+                        .hash(&mut hasher);
+                    let combined_version = hasher.finish().max(1);
+                    if data_version == combined_version {
+                        packet.set_msg_type(MsgType::PongTurn);
+                        _ = sender.try_send(buf.freeze());
+                        return Ok(());
+                    }
                     let mut list = session.network_state.full_client_simple_list(
                         session.ip,
                         session.allow_ikev2,
@@ -275,8 +289,10 @@ impl ControlHandler {
                     for (ip, _, _, _, client_type) in
                         peer_manager.get_remote_devices(&session.network_code)
                     {
-                        if ((client_type == crate::server::control_server::db::ClientType::Ikev2
-                            && session.allow_ikev2)
+                        if (client_type == crate::server::control_server::db::ClientType::Vnt
+                            || (client_type
+                                == crate::server::control_server::db::ClientType::Ikev2
+                                && session.allow_ikev2)
                             || (client_type
                                 == crate::server::control_server::db::ClientType::Wireguard
                                 && session.allow_wireguard))
@@ -290,11 +306,15 @@ impl ControlHandler {
                                     crate::server::control_server::db::ClientType::Wireguard => {
                                         crate::protocol::control_message::ClientType::Wireguard
                                     }
+                                    crate::server::control_server::db::ClientType::Vnt => {
+                                        crate::protocol::control_message::ClientType::Vnt
+                                    }
                                     _ => crate::protocol::control_message::ClientType::Ikev2,
                                 },
                             });
                         }
                     }
+                    list.data_version = combined_version;
                     list.time = i64::from_be_bytes(packet.payload()[..8].try_into()?);
                     if let Some(buf) = Self::push_client_ips(list) {
                         _ = sender.try_send(buf);
@@ -344,7 +364,7 @@ impl ControlHandler {
                 }
             }
             MsgType::RpcReq => {
-                Self::handle_rpc(session, &sender, &packet)?;
+                self.handle_rpc(session, &sender, &packet)?;
             }
             MsgType::SubnetSyncReq => {
                 let request = SubnetSyncRequest::from_slice(packet.payload())?;
@@ -646,22 +666,41 @@ impl ControlHandler {
         Ok(())
     }
     fn handle_rpc<B: AsRef<[u8]>>(
+        &self,
         session: &Session,
         sender: &Sender<Bytes>,
         packet: &NetPacket<B>,
     ) -> anyhow::Result<()> {
         let req = RpcMessageRequest::decode(packet.payload())?;
-        let Some(RpcReqPayload::ClientListReq(_)) = req.rpc_req_payload else {
-            return Ok(());
+        let payload = match req.rpc_req_payload {
+            Some(RpcReqPayload::ClientListReq(_)) => {
+                let list = session.network_state.client_info_list(
+                    session.ip,
+                    session.allow_ikev2,
+                    session.allow_wireguard,
+                );
+                RpcResPayload::ClientListRes(ClientListResponse { list })
+            }
+            Some(RpcReqPayload::BandwidthReq(request)) => {
+                anyhow::ensure!(request.json.len() <= 4096, "bandwidth request too large");
+                let request = serde_json::from_slice(&request.json)?;
+                let response = self.control_service.bandwidth.handle(
+                    crate::bandwidth::ClientKey {
+                        network: session.network_code.clone(),
+                        ip: session.ip,
+                        instance: session.client_instance_id.clone(),
+                    },
+                    request,
+                );
+                RpcResPayload::BandwidthRes(crate::protocol::rpc_message::BandwidthResponse {
+                    json: serde_json::to_vec(&response)?,
+                })
+            }
+            None => return Ok(()),
         };
-        let list = session.network_state.client_info_list(
-            session.ip,
-            session.allow_ikev2,
-            session.allow_wireguard,
-        );
         let response = RpcMessageResponse {
             id: req.id,
-            rpc_res_payload: Some(RpcResPayload::ClientListRes(ClientListResponse { list })),
+            rpc_res_payload: Some(payload),
         }
         .encode_to_vec();
         let net_packet_len = HEAD_LENGTH + response.len();

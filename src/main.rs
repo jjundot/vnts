@@ -7,6 +7,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod bandwidth;
+// Includes client-only learning types to keep the versioned wire module identical.
+#[allow(dead_code)]
+mod bandwidth_wire;
 mod http;
 mod managed_config;
 mod protocol;
@@ -99,6 +103,8 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
 
+    control_service.start_bandwidth(conf.bandwidth.clone());
+
     let certificate_fingerprint =
         server::turn_server_start(turn_config, control_service.clone()).await?;
 
@@ -184,7 +190,7 @@ async fn init_peer_manager(conf: &PeerConf, control_service: &ControlService) {
             let manager = peer_manager.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                manager.connect_to_peer(peer_addr);
+                manager.start_configured_peer(peer_addr);
             });
         }
     }

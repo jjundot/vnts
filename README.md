@@ -57,3 +57,7 @@ VITE_API_TARGET=http://localhost:自定义端口 pnpm dev
 cd frontend
 pnpm build        # 类型检查 + 构建，产物写入 ../static/
 ```
+
+## 带宽感知实验分支
+
+配置、行为和验证边界见 [带宽感知迁移](docs/bandwidth.md)。默认关闭自动迁移。

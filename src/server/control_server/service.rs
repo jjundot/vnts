@@ -262,6 +262,7 @@ impl SubscriptionSessionEntry {
 #[derive(Clone)]
 pub struct ControlService {
     server_instance_id: Arc<Vec<u8>>,
+    pub bandwidth: crate::bandwidth::BandwidthMonitor,
     default_net: Ipv4Net,
     default_gateway: Ipv4Addr,
     default_lease_duration: Duration,
@@ -301,6 +302,7 @@ impl ControlService {
                 rand::rng().fill_bytes(&mut value);
                 value
             }),
+            bandwidth: crate::bandwidth::BandwidthMonitor::new(vec![]),
             default_net,
             default_gateway,
             default_lease_duration: lease_duration,
@@ -319,6 +321,7 @@ impl ControlService {
             wireguard_runtime_error: Arc::new(RwLock::new(None)),
         };
 
+        service.bandwidth.set_instance(service.server_instance_id());
         let cleanup_interval = Duration::from_secs(30 * 60);
         let cleanup_interval = cleanup_interval
             .min(lease_duration / 2)
@@ -327,6 +330,11 @@ impl ControlService {
         service.migrate_managed_config_representation().await;
 
         Ok(service)
+    }
+
+    pub fn start_bandwidth(&self, config: crate::bandwidth::BandwidthConfig) {
+        self.bandwidth
+            .start(config, self.network_state_provider.clone());
     }
 
     pub fn server_instance_id(&self) -> Vec<u8> {
@@ -1828,64 +1836,58 @@ impl ControlService {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        let (wireguard_private_key, wireguard_public_key, wireguard_keys_changed) =
-            if client_type == ClientType::Wireguard {
-                match provided_wireguard_private_key {
-                    Some(private_key) => {
-                        let bytes = crate::server::wireguard::decode_key(private_key)
-                            .map_err(|error| anyhow::anyhow!("无效的 WireGuard 私钥：{error}"))?;
-                        let secret = boringtun::x25519::StaticSecret::from(bytes);
-                        let public = boringtun::x25519::PublicKey::from(&secret);
-                        let public_key =
-                            base64::engine::general_purpose::STANDARD.encode(public.as_bytes());
-                        let unchanged = existing.as_ref().is_some_and(|entry| {
-                            entry.wireguard_private_key.as_deref() == Some(private_key)
-                                && entry.wireguard_public_key.as_deref()
-                                    == Some(public_key.as_str())
-                        });
-                        if !unchanged
-                            && self
-                                .wireguard_public_key_exists(&public_key, network_code, device_id)
-                                .await?
-                        {
-                            bail!("该 WireGuard 私钥已绑定其他设备，不能重复使用");
-                        }
-                        (
-                            Some(private_key.to_string()),
-                            Some(public_key),
-                            !unchanged,
-                        )
+        let (wireguard_private_key, wireguard_public_key, wireguard_keys_changed) = if client_type
+            == ClientType::Wireguard
+        {
+            match provided_wireguard_private_key {
+                Some(private_key) => {
+                    let bytes = crate::server::wireguard::decode_key(private_key)
+                        .map_err(|error| anyhow::anyhow!("无效的 WireGuard 私钥：{error}"))?;
+                    let secret = boringtun::x25519::StaticSecret::from(bytes);
+                    let public = boringtun::x25519::PublicKey::from(&secret);
+                    let public_key =
+                        base64::engine::general_purpose::STANDARD.encode(public.as_bytes());
+                    let unchanged = existing.as_ref().is_some_and(|entry| {
+                        entry.wireguard_private_key.as_deref() == Some(private_key)
+                            && entry.wireguard_public_key.as_deref() == Some(public_key.as_str())
+                    });
+                    if !unchanged
+                        && self
+                            .wireguard_public_key_exists(&public_key, network_code, device_id)
+                            .await?
+                    {
+                        bail!("该 WireGuard 私钥已绑定其他设备，不能重复使用");
                     }
-                    None => {
-                        match existing.as_ref().and_then(|entry| {
-                            Some((
-                                entry.wireguard_private_key.clone()?,
-                                entry.wireguard_public_key.clone()?,
-                            ))
-                        }) {
-                            Some(keys) => (Some(keys.0), Some(keys.1), false),
-                            None => {
-                                let mut bytes = [0u8; 32];
-                                rand::rng().fill_bytes(&mut bytes);
-                                let secret = boringtun::x25519::StaticSecret::from(bytes);
-                                let public = boringtun::x25519::PublicKey::from(&secret);
-                                (
-                                    Some(
-                                        base64::engine::general_purpose::STANDARD.encode(bytes),
-                                    ),
-                                    Some(
-                                        base64::engine::general_purpose::STANDARD
-                                            .encode(public.as_bytes()),
-                                    ),
-                                    true,
-                                )
-                            }
+                    (Some(private_key.to_string()), Some(public_key), !unchanged)
+                }
+                None => {
+                    match existing.as_ref().and_then(|entry| {
+                        Some((
+                            entry.wireguard_private_key.clone()?,
+                            entry.wireguard_public_key.clone()?,
+                        ))
+                    }) {
+                        Some(keys) => (Some(keys.0), Some(keys.1), false),
+                        None => {
+                            let mut bytes = [0u8; 32];
+                            rand::rng().fill_bytes(&mut bytes);
+                            let secret = boringtun::x25519::StaticSecret::from(bytes);
+                            let public = boringtun::x25519::PublicKey::from(&secret);
+                            (
+                                Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+                                Some(
+                                    base64::engine::general_purpose::STANDARD
+                                        .encode(public.as_bytes()),
+                                ),
+                                true,
+                            )
                         }
                     }
                 }
-            } else {
-                (None, None, false)
-            };
+            }
+        } else {
+            (None, None, false)
+        };
         let device_name = match client_type {
             ClientType::Vnt => device_name
                 .or_else(|| existing.as_ref().map(|entry| entry.device_name.clone()))
@@ -2487,6 +2489,7 @@ impl ControlService {
     }
 
     pub fn set_peer_manager(&self, manager: Arc<crate::server::peer_server::PeerServerManager>) {
+        manager.set_bandwidth(self.bandwidth.clone());
         *self.peer_manager.write() = Some(manager);
     }
 
@@ -4074,15 +4077,15 @@ mod tests {
                 "10.92.0.8".parse().unwrap(),
                 DeviceIpType::Fixed,
                 ClientType::Ikev2,
-                    Some("old-password".to_string()),
-                    Some("Alice Phone".to_string()),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
+                Some("old-password".to_string()),
+                Some("Alice Phone".to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert!(
@@ -4430,7 +4433,10 @@ mod tests {
                         target_ip: "10.97.0.21".parse().unwrap(),
                     },
                 ]),
-                Some(vec!["10.53.53.53".parse().unwrap(), "10.53.53.54".parse().unwrap()]),
+                Some(vec![
+                    "10.53.53.53".parse().unwrap(),
+                    "10.53.53.54".parse().unwrap(),
+                ]),
                 None,
             )
             .await
@@ -4507,8 +4513,8 @@ mod tests {
 
     #[tokio::test]
     async fn wireguard_user_supplied_private_key_is_validated_and_deduplicated() {
-        use base64::engine::general_purpose::STANDARD;
         use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
 
         let service = ControlService::new(
             "10.98.0.0/24".parse().unwrap(),
@@ -4547,7 +4553,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(record.wireguard_private_key.as_deref(), Some(private_key.as_str()));
+        assert_eq!(
+            record.wireguard_private_key.as_deref(),
+            Some(private_key.as_str())
+        );
         assert_eq!(
             record.wireguard_public_key.as_deref(),
             Some(expected_public.as_str())
@@ -4616,7 +4625,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(record.wireguard_private_key.as_deref(), Some(private_key2.as_str()));
+        assert_eq!(
+            record.wireguard_private_key.as_deref(),
+            Some(private_key2.as_str())
+        );
 
         let error = service
             .add_device_typed(

@@ -9,6 +9,8 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ConfigFile {
+    #[serde(default)]
+    pub bandwidth: crate::bandwidth::BandwidthConfig,
     pub tcp_bind: Option<SocketAddr>,
     pub quic_bind: Option<SocketAddr>,
     pub ws_bind: Option<SocketAddr>,
@@ -203,6 +205,7 @@ impl Default for Ikev2Config {
 impl Default for ConfigFile {
     fn default() -> Self {
         Self {
+            bandwidth: Default::default(),
             tcp_bind: Some("[::]:29872".parse().unwrap()),
             quic_bind: Some("[::]:29872".parse().unwrap()),
             ws_bind: Some("[::]:29872".parse().unwrap()),
@@ -254,6 +257,7 @@ impl ConfigFile {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
+        self.bandwidth.validate()?;
         for network_code in self.white_list.iter().chain(self.custom_nets.keys()) {
             validate_network_code(network_code)?;
         }
@@ -623,6 +627,16 @@ key = "key.pem"
 # peer_servers = ["server1.example.com:29873", "192.168.1.100:29873"]
 # 服务器验证码，用于服务器之间的身份验证
 # server_token = "your-secret-token"
+
+# 带宽感知（可选；入口/出口容量分别配置，单位 Mbps）
+# public_interfaces 必须只统计公网业务，共用公网/私网网卡时先完成流量分类
+# [bandwidth]
+# enabled = true
+# automatic = false # 先观察，验证后再允许客户端 auto 迁移
+# inbound_mbps = 1000
+# outbound_mbps = 100
+# public_interfaces = ["eth0"] # Windows 可填 "Ethernet"
+# safety_percent = 10
 
 # IKEv2/IPsec 接入（可选；启用后通常需要管理员/root权限绑定 500/4500）
 # [ikev2]

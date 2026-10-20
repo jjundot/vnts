@@ -365,6 +365,14 @@ pub fn validate_managed_advanced_config(source: &str) -> anyhow::Result<()> {
             anyhow::bail!("{field} 不支持服务端下发");
         }
     }
+    if let Some(mode) = table.get("bandwidth_mode") {
+        let mode = mode
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("bandwidth_mode 必须是字符串"))?;
+        if !matches!(mode, "off" | "observe" | "auto") {
+            anyhow::bail!("bandwidth_mode 只能是 off、observe 或 auto");
+        }
+    }
     if let Some(mode) = table.get("device_mode") {
         let mode = mode
             .as_str()

@@ -1,0 +1,47 @@
+name: Bandwidth builds and tests
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/bandwidth-aware-migration]
+  pull_request:
+    paths: ['src/**', 'proto/**', '.github/workflows/bandwidth.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            suffix: ''
+          - os: windows-latest
+            suffix: '.exe'
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - run: pnpm --dir frontend install --frozen-lockfile && pnpm --dir frontend build
+      - run: cargo test --locked --bin vnts2
+      - run: cargo clippy --locked --bin vnts2 --all-targets -- -D warnings
+      - run: cargo build --locked --release --bin vnts2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bandwidth-server-${{ matrix.os }}
+          path: |
+            target/release/vnts2${{ matrix.suffix }}
+            docs/bandwidth.md
+          if-no-files-found: error
