@@ -14,7 +14,10 @@ use crate::server::reverse_proxy::{Change as MappingChange, MappingConfig, Mappi
 use crate::utils::config::{
     ClientAccessConfig, Ikev2Config, WireGuardConfig, load_ikev2_config, load_wireguard_config,
     update_client_access_config as persist_client_access_config,
-    update_ikev2_config as persist_ikev2_config, update_white_list as persist_white_list,
+    update_ikev2_config as persist_ikev2_config,
+    update_ip_geo_config as persist_ip_geo_config,
+    update_source_ip_whitelist as persist_source_ip_whitelist,
+    update_white_list as persist_white_list,
     update_wireguard_config as persist_wireguard_config, validate_network_code,
     validate_network_pattern,
 };
@@ -224,6 +227,95 @@ async fn update_network_whitelist(
         Ok(Ok(settings)) => ApiResponse::ok(settings).into_response(),
         Ok(Err(error)) => ApiResponse::<()>::err(format!("保存配置失败: {error}")).into_response(),
         Err(error) => ApiResponse::<()>::err(format!("保存配置任务失败: {error}")).into_response(),
+    }
+}
+
+async fn get_source_ip_whitelist(
+    State(state): State<AppState>,
+) -> ApiResponse<crate::utils::ip_geo::SourceIpWhitelistConfig> {
+    ApiResponse::ok(state.control_service.get_source_ip_whitelist())
+}
+
+async fn update_source_ip_whitelist(
+    State(state): State<AppState>,
+    Json(body): Json<crate::utils::ip_geo::SourceIpWhitelistConfig>,
+) -> Response {
+    let normalized = match body.validate() {
+        Ok(value) => value,
+        Err(error) => return ApiResponse::<()>::err(error.to_string()).into_response(),
+    };
+
+    let guard = state.config_update_lock.lock_owned().await;
+    match tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let persisted = persist_source_ip_whitelist(&state.config_path, &normalized)?;
+        state.control_service.set_source_ip_whitelist(persisted)
+    })
+    .await
+    {
+        Ok(Ok(settings)) => ApiResponse::ok(settings).into_response(),
+        Ok(Err(error)) => ApiResponse::<()>::err(format!("保存配置失败: {error}")).into_response(),
+        Err(error) => ApiResponse::<()>::err(format!("保存配置任务失败: {error}")).into_response(),
+    }
+}
+
+#[derive(Serialize)]
+struct IpGeoSettingsResponse {
+    config: crate::utils::ip_geo::IpGeoConfig,
+    status: crate::utils::ip_geo::IpGeoStatus,
+}
+
+async fn get_ip_geo_settings(
+    State(state): State<AppState>,
+) -> ApiResponse<IpGeoSettingsResponse> {
+    ApiResponse::ok(IpGeoSettingsResponse {
+        config: state.control_service.get_ip_geo_config(),
+        status: state.control_service.get_ip_geo_status(),
+    })
+}
+
+async fn update_ip_geo_settings(
+    State(state): State<AppState>,
+    Json(body): Json<crate::utils::ip_geo::IpGeoConfig>,
+) -> Response {
+    let normalized = match body.validate() {
+        Ok(value) => value,
+        Err(error) => return ApiResponse::<()>::err(error.to_string()).into_response(),
+    };
+
+    let guard = state.config_update_lock.lock_owned().await;
+    let control_service = state.control_service.clone();
+    let config_path = state.config_path.clone();
+    match tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let persisted = persist_ip_geo_config(&config_path, &normalized)?;
+        Ok::<_, anyhow::Error>(persisted)
+    })
+    .await
+    {
+        Ok(Ok(persisted)) => match control_service.apply_ip_geo_config(persisted.clone()) {
+            Ok(status) => ApiResponse::ok(IpGeoSettingsResponse {
+                config: persisted,
+                status,
+            })
+            .into_response(),
+            Err(error) => {
+                ApiResponse::<()>::err(format!("应用归属地配置失败: {error}")).into_response()
+            }
+        },
+        Ok(Err(error)) => ApiResponse::<()>::err(format!("保存配置失败: {error}")).into_response(),
+        Err(error) => ApiResponse::<()>::err(format!("保存配置任务失败: {error}")).into_response(),
+    }
+}
+
+async fn trigger_ip_geo_update(State(state): State<AppState>) -> Response {
+    match state.control_service.update_ip2region_now().await {
+        Ok(status) => ApiResponse::ok(IpGeoSettingsResponse {
+            config: state.control_service.get_ip_geo_config(),
+            status,
+        })
+        .into_response(),
+        Err(error) => ApiResponse::<()>::err(format!("更新 ip2region 失败: {error}")).into_response(),
     }
 }
 
@@ -2786,6 +2878,15 @@ fn build_app(app_state: AppState) -> Router {
             get(get_network_whitelist).put(update_network_whitelist),
         )
         .route(
+            "/settings/source-ip-whitelist",
+            get(get_source_ip_whitelist).put(update_source_ip_whitelist),
+        )
+        .route(
+            "/settings/ip-geo",
+            get(get_ip_geo_settings).put(update_ip_geo_settings),
+        )
+        .route("/settings/ip-geo/update", post(trigger_ip_geo_update))
+        .route(
             "/settings/ikev2",
             get(get_ikev2_settings).put(update_ikev2_settings),
         )
@@ -3494,6 +3595,164 @@ persistent_keepalive = 25
             String::from_utf8(status_body.to_vec())
                 .unwrap()
                 .contains("\"runtime_error\":")
+        );
+    }
+
+    #[tokio::test]
+    async fn source_ip_whitelist_routes_persist_and_enforce_runtime_policy() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("custom.toml");
+        std::fs::write(
+            &config_path,
+            "network = \"10.26.0.0/24\"\nwhite_list = []\nlease_duration = 86400\n",
+        )
+        .unwrap();
+        let control_service = ControlService::new(
+            "10.26.0.0/24".parse().unwrap(),
+            HashMap::new(),
+            HashSet::new(),
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+        let jwt_secret = "test-secret".to_string();
+        let app = build_app(AppState {
+            control_service: control_service.clone(),
+            auth_config: AuthConfig {
+                username: "admin".to_string(),
+                password: "admin".to_string(),
+                jwt_secret: jwt_secret.clone(),
+            },
+            config_path: Arc::new(config_path.clone()),
+            config_update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            managed_device_update_locks: Arc::new(dashmap::DashMap::new()),
+            client_access: Arc::new(parking_lot::RwLock::new(ClientAccessConfig::default())),
+            certificate_fingerprint: Arc::new("0".repeat(64)),
+            client_listener_ports: ClientListenerPorts::default(),
+        });
+
+        let token = jsonwebtoken::encode(
+            &Header::default(),
+            &Claims {
+                sub: "admin".to_string(),
+                exp: (time::OffsetDateTime::now_utc() + time::Duration::minutes(5))
+                    .unix_timestamp(),
+            },
+            &EncodingKey::from_secret(jwt_secret.as_bytes()),
+        )
+        .unwrap();
+        let authorization = format!("Bearer {token}");
+
+        // Initially empty -> allows everything.
+        assert!(
+            control_service
+                .check_source_ip_access("8.8.8.8".parse().unwrap())
+                .await
+                .is_ok()
+        );
+
+        let put_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings/source-ip-whitelist")
+                    .header(header::AUTHORIZATION, &authorization)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"cidrs":["203.0.113.10","198.51.100.0/24"],"regions":["上海"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_response.status(), StatusCode::OK);
+        let body = to_bytes(put_response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("203.0.113.10/32"));
+        assert!(text.contains("198.51.100.0/24"));
+        assert!(text.contains("上海"));
+
+        // Enable ip_geo via HTTP API (without external download URL / Tencent key in test).
+        let geo_put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings/ip-geo")
+                    .header(header::AUTHORIZATION, &authorization)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"enabled":true,"ip2region_path":"data/ip2region_v4.xdb","ip2region_url":"","update_interval_hours":0,"geolite2_path":"","tencent_lbs_key":""}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(geo_put.status(), StatusCode::OK);
+
+        // Persisted in config.toml and reloadable.
+        let reloaded = crate::utils::config::ConfigFile::load_from(Some(config_path)).unwrap();
+        assert_eq!(
+            reloaded.source_ip_whitelist.cidrs,
+            vec!["203.0.113.10/32", "198.51.100.0/24"]
+        );
+        assert_eq!(reloaded.source_ip_whitelist.regions, vec!["上海"]);
+        assert!(reloaded.ip_geo.enabled);
+        assert_eq!(reloaded.ip_geo.tencent_lbs_key, "");
+
+        // Runtime enforcement: private & CIDR pass, injected Shanghai passes, injected Beijing denied.
+        assert!(
+            control_service
+                .check_source_ip_access("192.168.1.5".parse().unwrap())
+                .await
+                .is_ok()
+        );
+        assert!(
+            control_service
+                .check_source_ip_access("203.0.113.10".parse().unwrap())
+                .await
+                .is_ok()
+        );
+        control_service.ip_geo_service().inject_test_geo(
+            "114.80.1.2".parse().unwrap(),
+            crate::utils::ip_geo::IpGeoInfo {
+                ip: "114.80.1.2".to_string(),
+                country: Some("China".to_string()),
+                country_code: Some("CN".to_string()),
+                region: Some("Shanghai".to_string()),
+                city: Some("Shanghai".to_string()),
+                org: Some("China Telecom".to_string()),
+                timezone: None,
+                raw_location: Some("中国 上海市 上海市".to_string()),
+                provider: "ip2region".to_string(),
+            },
+        );
+        control_service.ip_geo_service().inject_test_geo(
+            "202.106.0.20".parse().unwrap(),
+            crate::utils::ip_geo::IpGeoInfo {
+                ip: "202.106.0.20".to_string(),
+                country: Some("China".to_string()),
+                country_code: Some("CN".to_string()),
+                region: Some("Beijing".to_string()),
+                city: Some("Beijing".to_string()),
+                org: Some("China Unicom".to_string()),
+                timezone: None,
+                raw_location: Some("中国 北京市 北京市".to_string()),
+                provider: "ip2region".to_string(),
+            },
+        );
+        assert!(
+            control_service
+                .check_source_ip_access("114.80.1.2".parse().unwrap())
+                .await
+                .is_ok()
+        );
+        assert!(
+            control_service
+                .check_source_ip_access("202.106.0.20".parse().unwrap())
+                .await
+                .is_err()
         );
     }
 }

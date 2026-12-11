@@ -27,12 +27,18 @@ const classMap = {
         <div
           v-for="t in toasts"
           :key="t.id"
-          class="pointer-events-auto flex w-full max-w-sm items-center gap-2.5 rounded-xl border px-4 py-3 text-sm shadow-lg"
+          class="pointer-events-auto flex w-full max-w-md items-start gap-2.5 rounded-xl border px-4 py-3 text-sm shadow-lg backdrop-blur"
           :class="classMap[t.type]"
         >
-          <component :is="iconMap[t.type]" :size="17" class="shrink-0" />
-          <span class="min-w-0 flex-1 break-words">{{ t.message }}</span>
-          <button class="shrink-0 opacity-60 transition hover:opacity-100" @click="dismiss(t.id)">
+          <component :is="iconMap[t.type]" :size="17" class="mt-0.5 shrink-0" />
+          <div class="min-w-0 flex-1 break-words">
+            <div v-if="t.title" class="font-semibold leading-5">{{ t.title }}</div>
+            <div v-if="t.message" :class="t.title ? 'mt-0.5 text-xs opacity-90' : ''">{{ t.message }}</div>
+            <div v-if="t.lines?.length" class="mt-1 space-y-0.5 font-mono text-xs opacity-90">
+              <div v-for="(line, idx) in t.lines" :key="idx">{{ line }}</div>
+            </div>
+          </div>
+          <button class="mt-0.5 shrink-0 opacity-60 transition hover:opacity-100" @click="dismiss(t.id)">
             <X :size="14" />
           </button>
         </div>

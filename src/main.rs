@@ -104,6 +104,8 @@ async fn main() -> anyhow::Result<()> {
         conf.group_types,
     )
     .await?;
+    control_service.set_source_ip_whitelist(conf.source_ip_whitelist.clone())?;
+    control_service.apply_ip_geo_config(conf.ip_geo.clone())?;
 
     let certificate_fingerprint =
         server::turn_server_start(turn_config, control_service.clone()).await?;

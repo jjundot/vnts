@@ -1,6 +1,6 @@
 import { computed, onUnmounted, reactive, ref } from 'vue'
 import { deviceApi } from '@/api/modules'
-import type { DeviceInfo } from '@/types'
+import type { DeviceInfo, IpGeoInfo } from '@/types'
 
 /** 每个 IP 保留的历史采样点数 */
 const HISTORY_SIZE = 60
@@ -22,6 +22,8 @@ export interface DeviceGroup {
   /** 分组键：IP 或 no-ip-<device_id>，用于展开/图表 */
   key: string
   ip: string | null
+  remoteIp: string | null
+  ipGeo: IpGeoInfo | null
   devices: DeviceInfo[]
   hasOnline: boolean
   hasRemote: boolean
@@ -171,6 +173,12 @@ export function useDeviceMonitor() {
         (d.current_connection_id && d.current_connection_id.includes(q)) ||
         (d.ip && d.ip.includes(q)) ||
         (d.current_ip && d.current_ip.includes(q)) ||
+        (d.remote_ip && d.remote_ip.toLowerCase().includes(q)) ||
+        (d.ip_geo?.city && d.ip_geo.city.toLowerCase().includes(q)) ||
+        (d.ip_geo?.region && d.ip_geo.region.toLowerCase().includes(q)) ||
+        (d.ip_geo?.country && d.ip_geo.country.toLowerCase().includes(q)) ||
+        (d.ip_geo?.org && d.ip_geo.org.toLowerCase().includes(q)) ||
+        (d.ip_geo?.raw_location && d.ip_geo.raw_location.toLowerCase().includes(q)) ||
         d.advertised_subnets.some((subnet) => subnet.toLowerCase().includes(q)) ||
         d.device_id.toLowerCase().includes(q) ||
         d.device_name.toLowerCase().includes(q) ||
@@ -190,9 +198,15 @@ export function useDeviceMonitor() {
       const latencies = devs
         .map((d) => d.latency_ms)
         .filter((l): l is number => l !== null && l !== undefined)
+      const primaryRemoteDev =
+        devs.find((d) => d.status === 'Online' && d.remote_ip) ??
+        devs.find((d) => d.server_addr === null && d.remote_ip) ??
+        devs.find((d) => d.remote_ip)
       result.push({
         key,
         ip: key.startsWith('no-ip-') ? null : key,
+        remoteIp: primaryRemoteDev?.remote_ip ?? null,
+        ipGeo: primaryRemoteDev?.ip_geo ?? null,
         devices: devs,
         hasOnline: devs.some((d) => d.status === 'Online'),
         hasRemote: devs.some((d) => d.status === 'Remote'),

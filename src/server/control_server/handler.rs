@@ -58,13 +58,18 @@ impl ControlHandler {
         let Some(sender) = self.sender.upgrade() else {
             bail!("Sender is already dropped");
         };
+        let remote_ip = self.addr.ip();
         let reg = match request {
             RequestMessage::Reg(reg) => reg,
             RequestMessage::SubscriptionRegister(request) => {
                 progress.stage("register_subscription");
                 let response = match self
                     .control_service
-                    .register_subscription_connection(request, sender.clone())
+                    .register_subscription_connection_with_remote_ip(
+                        request,
+                        sender.clone(),
+                        Some(remote_ip),
+                    )
                     .await
                 {
                     Ok((config, session)) => {
@@ -84,7 +89,7 @@ impl ControlHandler {
                 progress.stage("fetch_subscription_config");
                 let response = match self
                     .control_service
-                    .fetch_subscription_config(request)
+                    .fetch_subscription_config_with_remote_ip(request, Some(remote_ip))
                     .await
                 {
                     Ok(config) => ResponseMessage::SubscriptionConfig(config),
@@ -109,7 +114,11 @@ impl ControlHandler {
         );
         let registration_mode = reg.registration_mode;
         progress.stage("register_service");
-        let session = match self.control_service.register(reg, sender.clone()).await {
+        let session = match self
+            .control_service
+            .register_with_remote_ip(reg, sender.clone(), Some(remote_ip))
+            .await
+        {
             Ok(session) => session,
             Err(e) => {
                 log::warn!("registration rejected addr={} error={e:#}", self.addr);

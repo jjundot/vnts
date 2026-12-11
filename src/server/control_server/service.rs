@@ -26,7 +26,7 @@ use rand::RngCore;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::SystemTime;
 use tokio::sync::mpsc::Sender;
@@ -309,6 +309,8 @@ pub struct ControlService {
     default_gateway: Ipv4Addr,
     default_lease_duration: Duration,
     white_list: Arc<RwLock<NetworkWhitelist>>,
+    source_ip_whitelist: Arc<RwLock<crate::utils::ip_geo::CompiledSourceIpWhitelist>>,
+    ip_geo: crate::utils::ip_geo::IpGeoService,
     db_nets: Arc<RwLock<HashMap<String, NetworkConfig>>>,
     network_state_provider: NetworkStateProvider,
     network_init_locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -384,6 +386,10 @@ impl ControlService {
             default_gateway,
             default_lease_duration: lease_duration,
             white_list: Arc::new(RwLock::new(white_list)),
+            source_ip_whitelist: Arc::new(RwLock::new(
+                crate::utils::ip_geo::CompiledSourceIpWhitelist::default(),
+            )),
+            ip_geo: crate::utils::ip_geo::IpGeoService::new(),
             db_nets: Arc::new(RwLock::new(db_nets)),
             network_state_provider: NetworkStateProvider::new(network_states),
             network_init_locks: Arc::new(DashMap::new()),
@@ -410,6 +416,169 @@ impl ControlService {
 
     pub fn server_instance_id(&self) -> Vec<u8> {
         self.server_instance_id.as_ref().clone()
+    }
+
+    #[cfg(test)]
+    pub fn ip_geo_service(&self) -> &crate::utils::ip_geo::IpGeoService {
+        &self.ip_geo
+    }
+
+    pub fn get_ip_geo_config(&self) -> crate::utils::ip_geo::IpGeoConfig {
+        self.ip_geo.config()
+    }
+
+    pub fn get_ip_geo_status(&self) -> crate::utils::ip_geo::IpGeoStatus {
+        self.ip_geo.status()
+    }
+
+    pub fn apply_ip_geo_config(
+        &self,
+        config: crate::utils::ip_geo::IpGeoConfig,
+    ) -> anyhow::Result<crate::utils::ip_geo::IpGeoStatus> {
+        self.ip_geo.apply_config(config)
+    }
+
+    pub async fn update_ip2region_now(&self) -> anyhow::Result<crate::utils::ip_geo::IpGeoStatus> {
+        self.ip_geo.update_ip2region_now().await
+    }
+
+    pub fn get_source_ip_whitelist(&self) -> crate::utils::ip_geo::SourceIpWhitelistConfig {
+        self.source_ip_whitelist.read().config()
+    }
+
+    pub fn set_source_ip_whitelist(
+        &self,
+        config: crate::utils::ip_geo::SourceIpWhitelistConfig,
+    ) -> anyhow::Result<crate::utils::ip_geo::SourceIpWhitelistConfig> {
+        let compiled = crate::utils::ip_geo::CompiledSourceIpWhitelist::compile(config)?;
+        let normalized = compiled.config();
+        *self.source_ip_whitelist.write() = compiled;
+        Ok(normalized)
+    }
+
+    pub async fn check_source_ip_access(
+        &self,
+        ip: IpAddr,
+    ) -> Result<Option<crate::utils::ip_geo::IpGeoInfo>, String> {
+        let compiled = self.source_ip_whitelist.read().clone();
+        compiled.evaluate_async(ip, &self.ip_geo).await
+    }
+
+    /// Records the observed public/remote IP of a device.
+    /// Offline geolocation lookup is ONLY performed when `ip_geo.enabled` is true
+    /// AND the IP changed or has no stored geolocation yet. If local offline DB
+    /// returns no result and Tencent LBS key is configured, falls back asynchronously.
+    pub fn record_device_remote_ip(
+        &self,
+        network_code: &str,
+        device_id: &str,
+        remote_ip: IpAddr,
+        known_geo: Option<crate::utils::ip_geo::IpGeoInfo>,
+    ) {
+        let normalized_ip = crate::utils::ip_geo::normalize_ip(remote_ip);
+        let ip_str = normalized_ip.to_string();
+        let geo_enabled = self.ip_geo.is_enabled();
+
+        let (should_persist, resolved_geo, need_tencent_fallback) =
+            if let Some(state) = self.network_state_provider.get(network_code) {
+                let (changed, needs_lookup, existing_geo) =
+                    state.update_device_remote_ip(device_id, normalized_ip, known_geo);
+                if needs_lookup && geo_enabled {
+                    let looked_up = self.ip_geo.lookup(normalized_ip);
+                    if let Some(ref geo) = looked_up {
+                        state.set_device_ip_geo(device_id, &ip_str, geo.clone());
+                    }
+                    let fallback = looked_up.is_none() && self.ip_geo.has_tencent_fallback();
+                    (true, looked_up, fallback)
+                } else {
+                    (changed, existing_geo, false)
+                }
+            } else {
+                let service = self.clone();
+                let network_code_owned = network_code.to_string();
+                let device_id_owned = device_id.to_string();
+                tokio::spawn(async move {
+                    let existing = db::get_device(&network_code_owned, &device_id_owned)
+                        .await
+                        .ok()
+                        .flatten();
+                    let ip_same = existing
+                        .as_ref()
+                        .is_some_and(|rec| rec.last_remote_ip.as_deref() == Some(ip_str.as_str()));
+                    if ip_same
+                        && (!geo_enabled
+                            || existing.as_ref().is_some_and(|rec| rec.last_ip_geo.is_some()))
+                    {
+                        return;
+                    }
+                    let geo = if !geo_enabled {
+                        None
+                    } else if let Some(known) = known_geo {
+                        Some(known)
+                    } else if let Some(local) = service.ip_geo.lookup(normalized_ip) {
+                        Some(local)
+                    } else if service.ip_geo.has_tencent_fallback() {
+                        service.ip_geo.lookup_tencent_lbs(normalized_ip).await
+                    } else {
+                        None
+                    };
+                    let _ = db::update_device_remote_info(
+                        &network_code_owned,
+                        &device_id_owned,
+                        Some(&ip_str),
+                        Some(geo.as_ref()),
+                    )
+                    .await;
+                });
+                return;
+            };
+
+        if should_persist {
+            let network_code_owned = network_code.to_string();
+            let device_id_owned = device_id.to_string();
+            let ip_str_db = ip_str.clone();
+            tokio::spawn(async move {
+                if let Err(err) = db::update_device_remote_info(
+                    &network_code_owned,
+                    &device_id_owned,
+                    Some(&ip_str_db),
+                    Some(resolved_geo.as_ref()),
+                )
+                .await
+                {
+                    log::debug!(
+                        "failed to persist remote IP for {}/{}: {err:#}",
+                        network_code_owned,
+                        device_id_owned
+                    );
+                }
+            });
+        }
+
+        if need_tencent_fallback {
+            let service = self.clone();
+            let network_code_owned = network_code.to_string();
+            let device_id_owned = device_id.to_string();
+            tokio::spawn(async move {
+                let Some(geo) = service.ip_geo.lookup_tencent_lbs(normalized_ip).await else {
+                    return;
+                };
+                let updated = service
+                    .network_state_provider
+                    .get(&network_code_owned)
+                    .map(|state| state.set_device_ip_geo(&device_id_owned, &ip_str, geo.clone()))
+                    .unwrap_or(true);
+                if updated {
+                    let _ = db::update_device_remote_info(
+                        &network_code_owned,
+                        &device_id_owned,
+                        Some(&ip_str),
+                        Some(Some(&geo)),
+                    )
+                    .await;
+                }
+            });
+        }
     }
 
     async fn migrate_managed_config_representation(&self) {
@@ -612,10 +781,20 @@ impl ControlService {
         nets
     }
 
+    #[allow(dead_code)]
     pub async fn register(
         &self,
         reg_req: RegRequestMsg,
         sender: Sender<Bytes>,
+    ) -> anyhow::Result<Session> {
+        self.register_with_remote_ip(reg_req, sender, None).await
+    }
+
+    pub async fn register_with_remote_ip(
+        &self,
+        reg_req: RegRequestMsg,
+        sender: Sender<Bytes>,
+        remote_ip: Option<IpAddr>,
     ) -> anyhow::Result<Session> {
         let client_type = match reg_req.client_type {
             crate::protocol::control_message::ClientType::Vnt => ClientType::Vnt,
@@ -624,7 +803,8 @@ impl ControlService {
             }
             _ => bail!("此入口仅接受 VNT 或远程桌面客户端"),
         };
-        self.register_inner(reg_req, sender, client_type).await
+        self.register_inner(reg_req, sender, client_type, remote_ip)
+            .await
     }
 
     async fn register_inner(
@@ -632,6 +812,7 @@ impl ControlService {
         reg_req: RegRequestMsg,
         sender: Sender<Bytes>,
         client_type: ClientType,
+        remote_ip: Option<IpAddr>,
     ) -> anyhow::Result<Session> {
         let progress = crate::utils::diagnostics::Operation::new(
             "register",
@@ -691,7 +872,16 @@ impl ControlService {
             "客户端类型与组用途不匹配"
         );
 
+        let mut known_geo = None;
         if is_new_network {
+            // Check source IP only after network_code whitelist and group_type checks pass,
+            // and before creating any new network record in DB.
+            if let Some(ip) = remote_ip {
+                known_geo = self
+                    .check_source_ip_access(ip)
+                    .await
+                    .map_err(|reason| anyhow::anyhow!("源 IP 不在白名单中: {reason}"))?;
+            }
             progress.stage("save_new_network");
             db::save_network(&NetworkRecord {
                 network_code: network_code.clone(),
@@ -777,6 +967,17 @@ impl ControlService {
                 .or(reg_req.ip)
                 .ok_or_else(|| anyhow::anyhow!("远程设备必须配置连接 ID"))?;
             anyhow::ensure!(!excluded.contains(&requested), "连接 ID 已在其他服务器使用");
+        }
+
+        // Enforce source IP whitelist right before committing the session,
+        // after all network/private/device authentication checks have passed.
+        if !is_new_network
+            && let Some(ip) = remote_ip
+        {
+            known_geo = self
+                .check_source_ip_access(ip)
+                .await
+                .map_err(|reason| anyhow::anyhow!("源 IP 不在白名单中: {reason}"))?;
         }
 
         let (session, entry) = {
@@ -904,12 +1105,25 @@ impl ControlService {
             db::save_or_update_device(&record).await?;
         }
 
+        if let Some(ip) = remote_ip {
+            self.record_device_remote_ip(&session.network_code, &session.device_id, ip, known_geo);
+        }
         Ok(session)
     }
 
+    #[allow(dead_code)]
     pub async fn fetch_subscription_config(
         &self,
         request: SubscriptionConfigFetchRequest,
+    ) -> anyhow::Result<SubscriptionConfigEnvelope> {
+        self.fetch_subscription_config_with_remote_ip(request, None)
+            .await
+    }
+
+    pub async fn fetch_subscription_config_with_remote_ip(
+        &self,
+        request: SubscriptionConfigFetchRequest,
+        remote_ip: Option<IpAddr>,
     ) -> anyhow::Result<SubscriptionConfigEnvelope> {
         let record = db::get_managed_config_by_join_id(&request.join_id)
             .await?
@@ -933,6 +1147,11 @@ impl ControlService {
         if !constant_time_hash_eq(&expected, &request.client_proof) {
             bail!("订阅链接凭据无效或已被重新签发");
         }
+        if let Some(ip) = remote_ip {
+            self.check_source_ip_access(ip)
+                .await
+                .map_err(|reason| anyhow::anyhow!("源 IP 不在白名单中: {reason}"))?;
+        }
         let mut server_nonce = vec![0_u8; 32];
         rand::rng().fill_bytes(&mut server_nonce);
         let proof = SubscriptionServerProof {
@@ -945,10 +1164,21 @@ impl ControlService {
 
     /// Registers a long-lived subscription control connection without
     /// allocating an address or joining the traffic network.
+    #[allow(dead_code)]
     pub async fn register_subscription_connection(
         &self,
         request: SubscriptionRegisterRequest,
         sender: Sender<Bytes>,
+    ) -> anyhow::Result<(SubscriptionConfigEnvelope, SubscriptionControlSession)> {
+        self.register_subscription_connection_with_remote_ip(request, sender, None)
+            .await
+    }
+
+    pub async fn register_subscription_connection_with_remote_ip(
+        &self,
+        request: SubscriptionRegisterRequest,
+        sender: Sender<Bytes>,
+        remote_ip: Option<IpAddr>,
     ) -> anyhow::Result<(SubscriptionConfigEnvelope, SubscriptionControlSession)> {
         // The link only carries the join id; the device identity comes from the
         // authenticated record, never from the request itself.
@@ -978,6 +1208,13 @@ impl ControlService {
         }
         let random_id = rand::random::<u64>();
         let ip = record.configured_ip.context("受管设备未配置目标 IP")?;
+        let known_geo = if let Some(remote_ip) = remote_ip {
+            self.check_source_ip_access(remote_ip)
+                .await
+                .map_err(|reason| anyhow::anyhow!("源 IP 不在白名单中: {reason}"))?
+        } else {
+            None
+        };
         self.subscription_sessions.insert(
             identity.clone(),
             SubscriptionSessionEntry {
@@ -1000,6 +1237,9 @@ impl ControlService {
             },
         );
         let envelope = self.subscription_envelope(&record, proof)?;
+        if let Some(remote_ip) = remote_ip {
+            self.record_device_remote_ip(&identity.0, &identity.1, remote_ip, known_geo);
+        }
         Ok((
             envelope,
             SubscriptionControlSession {
@@ -1369,7 +1609,7 @@ impl ControlService {
             subscription: None,
             client_instance_id: Vec::new(),
         };
-        self.register_inner(request, sender, ClientType::Ikev2)
+        self.register_inner(request, sender, ClientType::Ikev2, None)
             .await
     }
 
@@ -1412,7 +1652,7 @@ impl ControlService {
             subscription: None,
             client_instance_id: Vec::new(),
         };
-        self.register_inner(request, sender, ClientType::Wireguard)
+        self.register_inner(request, sender, ClientType::Wireguard, None)
             .await
     }
 
@@ -2990,6 +3230,8 @@ impl ControlService {
                         subscription_applied_revision: None,
                         subscription_status: None,
                         subscription_error: None,
+                        remote_ip: r.last_remote_ip,
+                        ip_geo: r.last_ip_geo,
                     })
                     .collect(),
                 Err(e) => {
@@ -3035,6 +3277,8 @@ impl ControlService {
                     subscription_applied_revision: None,
                     subscription_status: None,
                     subscription_error: None,
+                    remote_ip: None,
+                    ip_geo: None,
                 });
             }
         }
@@ -3225,6 +3469,8 @@ pub struct DeviceInfoVO {
     pub subscription_applied_revision: Option<i64>,
     pub subscription_status: Option<String>,
     pub subscription_error: Option<String>,
+    pub remote_ip: Option<String>,
+    pub ip_geo: Option<crate::utils::ip_geo::IpGeoInfo>,
 }
 
 #[derive(Serialize)]

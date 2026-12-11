@@ -17,7 +17,7 @@ import {
   RefreshCw,
   Trash2,
 } from '@lucide/vue'
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import QRCode from 'qrcode'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError } from '@/api/client'
@@ -298,6 +298,70 @@ function vntSyncTooltip(group: DeviceGroup) {
       : '尚未签发订阅链接，无法实时同步'
   return device.subscription_error ? `${state}\n同步异常：${device.subscription_error}` : state
 }
+
+// ---------- 内网 IP 悬停展示公网 IP 归属信息（Toast） ----------
+const IP_GEO_TOAST_KEY = 'device-ip-geo'
+let ipHoverTimer: ReturnType<typeof setTimeout> | null = null
+
+function formatGeoLocation(group: DeviceGroup): string | null {
+  const geo = group.ipGeo
+  if (!geo) return null
+  const parts: string[] = []
+  for (const item of [geo.city, geo.region, geo.country || geo.country_code]) {
+    const trimmed = item?.trim()
+    if (trimmed && !parts.some((existing) => existing.toLowerCase() === trimmed.toLowerCase())) {
+      parts.push(trimmed)
+    }
+  }
+  if (parts.length > 0) return parts.join(', ')
+  return geo.raw_location?.trim() || null
+}
+
+function showIpGeoToast(group: DeviceGroup) {
+  if (!group.remoteIp) return
+  const geo = group.ipGeo
+  const title = group.hasOnline
+    ? `Public IP: ${group.remoteIp}`
+    : `Last Public IP: ${group.remoteIp}`
+  const lines: string[] = []
+  const location = formatGeoLocation(group)
+  if (location) {
+    lines.push(`Location: ${location}`)
+  } else {
+    lines.push('Location: Pending / Unavailable')
+  }
+  if (geo?.org) lines.push(`Org: ${geo.org}`)
+  if (geo?.timezone) lines.push(`Timezone: ${geo.timezone}`)
+  if (geo?.provider) lines.push(`Source: ${geo.provider}`)
+  const deviceLabel = group.devices[0]?.device_name || group.ip || ''
+  toast.showRich(deviceLabel, {
+    key: IP_GEO_TOAST_KEY,
+    title,
+    lines,
+    type: 'info',
+    duration: 5000,
+  })
+}
+
+function onIpHoverStart(group: DeviceGroup) {
+  if (!group.remoteIp) return
+  if (ipHoverTimer) clearTimeout(ipHoverTimer)
+  ipHoverTimer = setTimeout(() => {
+    ipHoverTimer = null
+    showIpGeoToast(group)
+  }, 180)
+}
+
+function onIpHoverEnd() {
+  if (ipHoverTimer) {
+    clearTimeout(ipHoverTimer)
+    ipHoverTimer = null
+  }
+}
+
+onUnmounted(() => {
+  onIpHoverEnd()
+})
 
 function differingSessionIp(group: DeviceGroup) {
   const device = localDevice(group)
@@ -677,10 +741,31 @@ async function executeDelete() {
                 </div>
               </td>
               <td class="px-4 py-3 font-mono text-slate-600 dark:text-slate-400">
-                <span>{{ group.ip || '-' }}</span>
-                <span v-if="differingSessionIp(group)" class="ml-1 text-xs text-amber-600 dark:text-amber-400">
-                  （当前使用：{{ differingSessionIp(group) }}）
-                </span>
+                <div
+                  class="inline-flex flex-col items-start"
+                  @mouseenter="onIpHoverStart(group)"
+                  @mouseleave="onIpHoverEnd"
+                >
+                  <div class="flex items-center">
+                    <span
+                      :class="group.remoteIp ? 'cursor-help underline decoration-dotted decoration-slate-300 underline-offset-4 dark:decoration-slate-600' : ''"
+                    >
+                      {{ group.ip || '-' }}
+                    </span>
+                    <span v-if="differingSessionIp(group)" class="ml-1 text-xs text-amber-600 dark:text-amber-400">
+                      （当前使用：{{ differingSessionIp(group) }}）
+                    </span>
+                  </div>
+                  <button
+                    v-if="group.remoteIp"
+                    type="button"
+                    class="mt-0.5 text-[11px] leading-4 text-slate-400 transition hover:text-blue-600 dark:text-slate-500 dark:hover:text-blue-400"
+                    :title="group.hasOnline ? '点击复制公网 IP' : '最近一次连接公网 IP（点击复制）'"
+                    @click.stop="copyCredential(group.remoteIp)"
+                  >
+                    {{ group.remoteIp }}
+                  </button>
+                </div>
               </td>
               <td v-if="!isRemote" class="px-4 py-3">
                 <div v-if="group.advertisedSubnets.length" class="flex max-w-72 flex-wrap gap-1">

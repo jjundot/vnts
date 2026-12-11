@@ -245,17 +245,11 @@ impl WireGuardService {
                 .get(&packet.receiver_idx)
                 .context("未知的 WireGuard 会话")?,
         };
-        if !self.peers.contains_key(&public_key) {
+        let is_new_peer = !self.peers.contains_key(&public_key);
+        if is_new_peer {
             self.connect_peer(public_key, address).await?;
-        } else {
-            let peer = self.peers.get_mut(&public_key).unwrap();
-            if peer.address != address {
-                self.address_to_peer.remove(&peer.address);
-                peer.address = address;
-            }
-            self.address_to_peer.insert(address, public_key);
         }
-        self.process_tunnel_input(public_key, data).await?;
+        self.process_tunnel_input(public_key, data, address).await?;
         // Only refresh liveness after boringtun has successfully authenticated and
         // processed the packet. Parsing a UDP packet or matching its receiver index
         // alone must not keep a peer online.
@@ -270,11 +264,17 @@ impl WireGuardService {
         public_key: [u8; 32],
         address: SocketAddr,
     ) -> anyhow::Result<()> {
+        // Verify the public key belongs to a registered device BEFORE checking source IP.
         let peer_config = self
             .devices
             .get(&public_key)
             .context("WireGuard 公钥未绑定到设备")?
             .clone();
+        let known_geo = self
+            .control
+            .check_source_ip_access(address.ip())
+            .await
+            .map_err(|reason| anyhow::anyhow!("源 IP 不在白名单中: {reason}"))?;
         let (sender, mut receiver) = mpsc::channel(CHANNEL_CAPACITY);
         let session = self
             .control
@@ -284,6 +284,12 @@ impl WireGuardService {
                 sender,
             )
             .await?;
+        self.control.record_device_remote_ip(
+            &peer_config.network_code,
+            &peer_config.device_id,
+            address.ip(),
+            known_geo,
+        );
         let relay_tx = self.relay_tx.clone();
         let relay_task = tokio::spawn(async move {
             while let Some(packet) = receiver.recv().await {
@@ -325,8 +331,10 @@ impl WireGuardService {
         &mut self,
         public_key: [u8; 32],
         data: &[u8],
+        src_address: SocketAddr,
     ) -> anyhow::Result<()> {
         let mut input = data;
+        let mut address_verified = false;
         loop {
             let action = {
                 let peer = self
@@ -344,6 +352,35 @@ impl WireGuardService {
                 }
             };
             input = &[];
+            if !address_verified && !matches!(action, TunnelAction::Error(_) | TunnelAction::Expired) {
+                address_verified = true;
+                if let Some(prev_addr) = self.peers.get(&public_key).map(|p| p.address)
+                    && prev_addr != src_address
+                {
+                    let ip_changed = prev_addr.ip() != src_address.ip();
+                    let known_geo = if ip_changed {
+                        self.control
+                            .check_source_ip_access(src_address.ip())
+                            .await
+                            .map_err(|reason| anyhow::anyhow!("源 IP 不在白名单中: {reason}"))?
+                    } else {
+                        None
+                    };
+                    if let Some(peer) = self.peers.get_mut(&public_key) {
+                        self.address_to_peer.remove(&peer.address);
+                        peer.address = src_address;
+                        self.address_to_peer.insert(src_address, public_key);
+                        if ip_changed {
+                            self.control.record_device_remote_ip(
+                                &peer.config.network_code,
+                                &peer.config.device_id,
+                                src_address.ip(),
+                                known_geo,
+                            );
+                        }
+                    }
+                }
+            }
             match action {
                 TunnelAction::Done => return Ok(()),
                 TunnelAction::Expired => {

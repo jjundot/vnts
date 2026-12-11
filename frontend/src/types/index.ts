@@ -34,6 +34,18 @@ export interface NetworkInfo {
 
 export type DeviceStatus = 'Online' | 'Remote' | string
 
+export interface IpGeoInfo {
+  ip: string
+  country?: string | null
+  country_code?: string | null
+  region?: string | null
+  city?: string | null
+  org?: string | null
+  timezone?: string | null
+  raw_location?: string | null
+  provider: string
+}
+
 export interface DeviceInfo {
   device_id: string
   device_name: string
@@ -71,6 +83,8 @@ export interface DeviceInfo {
   subscription_applied_revision: number | null
   subscription_status: string | null
   subscription_error: string | null
+  remote_ip?: string | null
+  ip_geo?: IpGeoInfo | null
 }
 
 export interface CreateNetworkPayload {
@@ -203,6 +217,36 @@ export interface DeviceWireGuardAccessInfo {
 export interface NetworkWhitelistSettings {
   network_codes: string[]
   network_patterns: string[]
+}
+
+export interface SourceIpWhitelistSettings {
+  cidrs: string[]
+  regions: string[]
+}
+
+export interface IpGeoConfig {
+  enabled: boolean
+  ip2region_path: string
+  ip2region_url: string
+  update_interval_hours: number
+  geolite2_path: string
+  tencent_lbs_key: string
+}
+
+export interface IpGeoStatus {
+  enabled: boolean
+  ready: boolean
+  ip2region_loaded: boolean
+  ip2region_size_bytes: number
+  ip2region_updated_at: number | null
+  geolite2_loaded: boolean
+  updating: boolean
+  last_error: string | null
+}
+
+export interface IpGeoSettingsResponse {
+  config: IpGeoConfig
+  status: IpGeoStatus
 }
 
 export interface ClientAccessSettings {

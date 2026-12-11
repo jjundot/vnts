@@ -8,7 +8,7 @@ use dashmap::DashMap;
 use ipnet::Ipv4Net;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::ops::Deref;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -227,6 +227,8 @@ pub struct DeviceEntry {
     pub wireguard_input_routes: Vec<Ikev2InputRoute>,
     pub wireguard_dns: Vec<Ipv4Addr>,
     pub subnet_advertisement_active: bool,
+    pub last_remote_ip: Option<String>,
+    pub last_ip_geo: Option<crate::utils::ip_geo::IpGeoInfo>,
 }
 
 pub fn system_time_to_i64(st: SystemTime) -> i64 {
@@ -293,6 +295,8 @@ impl DeviceEntry {
             wireguard_input_routes: record.wireguard_input_routes,
             wireguard_dns: record.wireguard_dns,
             subnet_advertisement_active: false,
+            last_remote_ip: record.last_remote_ip,
+            last_ip_geo: record.last_ip_geo,
         }
     }
 
@@ -336,6 +340,8 @@ impl DeviceEntry {
             last_connect_time: system_time_to_i64(self.last_connect_time),
             tx_bytes: self.traffic_stats.get_tx() as i64,
             rx_bytes: self.traffic_stats.get_rx() as i64,
+            last_remote_ip: self.last_remote_ip.clone(),
+            last_ip_geo: self.last_ip_geo.clone(),
         }
     }
 }
@@ -813,6 +819,8 @@ impl NetworkState {
                     wireguard_input_routes,
                     wireguard_dns,
                     subnet_advertisement_active: false,
+                    last_remote_ip: None,
+                    last_ip_geo: None,
                 },
             );
         }
@@ -1180,9 +1188,57 @@ impl NetworkState {
                 subscription_applied_revision: None,
                 subscription_status: None,
                 subscription_error: None,
+                remote_ip: entry.last_remote_ip.clone(),
+                ip_geo: entry.last_ip_geo.clone(),
             });
         }
         list
+    }
+
+    /// Updates a device's observed public/remote IP.
+    /// Returns `(ip_changed, needs_lookup, existing_geo)`.
+    pub fn update_device_remote_ip(
+        &self,
+        device_id: &str,
+        remote_ip: IpAddr,
+        cached_geo: Option<crate::utils::ip_geo::IpGeoInfo>,
+    ) -> (bool, bool, Option<crate::utils::ip_geo::IpGeoInfo>) {
+        let ip_str = crate::utils::ip_geo::normalize_ip(remote_ip).to_string();
+        let mut guard = self.lease_state.lock();
+        let Some(entry) = guard.device_map.get_mut(device_id) else {
+            return (false, false, None);
+        };
+        let ip_changed = entry.last_remote_ip.as_deref() != Some(ip_str.as_str());
+        entry.last_remote_ip = Some(ip_str);
+        if let Some(geo) = cached_geo {
+            let geo_changed = entry.last_ip_geo.as_ref() != Some(&geo);
+            entry.last_ip_geo = Some(geo.clone());
+            return (ip_changed || geo_changed, false, Some(geo));
+        }
+        if ip_changed {
+            entry.last_ip_geo = None;
+            return (true, true, None);
+        }
+        let existing_geo = entry.last_ip_geo.clone();
+        let needs_lookup = existing_geo.is_none();
+        (false, needs_lookup, existing_geo)
+    }
+
+    pub fn set_device_ip_geo(
+        &self,
+        device_id: &str,
+        expected_ip: &str,
+        geo: crate::utils::ip_geo::IpGeoInfo,
+    ) -> bool {
+        let mut guard = self.lease_state.lock();
+        let Some(entry) = guard.device_map.get_mut(device_id) else {
+            return false;
+        };
+        if entry.last_remote_ip.as_deref() != Some(expected_ip) {
+            return false;
+        }
+        entry.last_ip_geo = Some(geo);
+        true
     }
 
     pub fn changed_client_simple_list(
@@ -1521,6 +1577,8 @@ impl NetworkStateInner {
                 wireguard_input_routes: Vec::new(),
                 wireguard_dns: Vec::new(),
                 subnet_advertisement_active: false,
+                last_remote_ip: None,
+                last_ip_geo: None,
             });
             self.data_version += 1;
             entry.ip = Some(key);
@@ -1695,6 +1753,8 @@ impl NetworkStateInner {
                         wireguard_input_routes: Vec::new(),
                         wireguard_dns: Vec::new(),
                         subnet_advertisement_active,
+                        last_remote_ip: None,
+                        last_ip_geo: None,
                     }
                 };
                 self.add_device(entry);
@@ -1763,6 +1823,8 @@ impl NetworkStateInner {
                 wireguard_input_routes: Vec::new(),
                 wireguard_dns: Vec::new(),
                 subnet_advertisement_active,
+                last_remote_ip: None,
+                last_ip_geo: None,
             }
         };
         self.add_device(entry);

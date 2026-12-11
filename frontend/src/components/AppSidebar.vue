@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ChevronDown, Link2, Network, Route, Radio, Server, Settings, ShieldCheck, Waves } from '@lucide/vue'
+import { ChevronDown, Globe, Link2, Network, Route, Radio, Server, Settings, ShieldCheck, Waves } from '@lucide/vue'
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 import AppLogo from './AppLogo.vue'
@@ -9,7 +9,10 @@ const { sectionStates } = useSettingsNavigation()
 const route = useRoute()
 const settingsActive = computed(() => route.name === 'settings')
 const activeSettingsSection = computed(() =>
-  route.query.section === 'client-access' || route.query.section === 'ikev2' || route.query.section === 'wireguard'
+  route.query.section === 'source-ip-whitelist' ||
+  route.query.section === 'client-access' ||
+  route.query.section === 'ikev2' ||
+  route.query.section === 'wireguard'
     ? route.query.section
     : 'access-control',
 )
@@ -67,6 +70,15 @@ const activeSettingsSection = computed(() =>
               <ShieldCheck :size="15" class="shrink-0" />
               <span class="min-w-0 flex-1 truncate">访问控制</span>
               <span v-if="sectionStates['access-control'].dirty" class="h-2 w-2 shrink-0 rounded-full bg-amber-500" title="有未保存修改"></span>
+            </RouterLink>
+            <RouterLink
+              :to="{ name: 'settings', query: { section: 'source-ip-whitelist' } }"
+              class="settings-submenu-item"
+              :class="activeSettingsSection === 'source-ip-whitelist' ? 'settings-submenu-active' : ''"
+            >
+              <Globe :size="15" class="shrink-0" />
+              <span class="min-w-0 flex-1 truncate">源 IP 白名单</span>
+              <span v-if="sectionStates['source-ip-whitelist'].dirty" class="h-2 w-2 shrink-0 rounded-full bg-amber-500" title="有未保存修改"></span>
             </RouterLink>
             <RouterLink
               :to="{ name: 'settings', query: { section: 'client-access' } }"

@@ -31,6 +31,8 @@ const DEVICE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS devices (
             last_connect_time INTEGER NOT NULL,
             tx_bytes INTEGER NOT NULL DEFAULT 0,
             rx_bytes INTEGER NOT NULL DEFAULT 0,
+            last_remote_ip TEXT,
+            last_ip_geo TEXT,
             UNIQUE(device_id, network_code)
         )";
 
@@ -201,6 +203,8 @@ pub struct DeviceRecord {
     pub last_connect_time: i64,
     pub tx_bytes: i64,
     pub rx_bytes: i64,
+    pub last_remote_ip: Option<String>,
+    pub last_ip_geo: Option<crate::utils::ip_geo::IpGeoInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -258,6 +262,17 @@ fn decode_json_column<T: DeserializeOwned>(
 ) -> Result<T, sqlx::Error> {
     let value: String = row.try_get(column)?;
     serde_json::from_str(&value).map_err(|error| sqlx::Error::Decode(Box::new(error)))
+}
+
+fn decode_optional_json_column<T: DeserializeOwned>(
+    row: &SqliteRow,
+    column: &str,
+) -> Result<Option<T>, sqlx::Error> {
+    let value: Option<String> = row.try_get(column)?;
+    match value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(json) => Ok(serde_json::from_str(json).ok()),
+        None => Ok(None),
+    }
 }
 
 /// SQLite has no `ADD COLUMN IF NOT EXISTS`.  Treat only the expected
@@ -412,6 +427,12 @@ pub async fn init_db_pool() -> anyhow::Result<()> {
         .execute(&pool)
         .await;
     let _ = sqlx::query("ALTER TABLE devices ADD COLUMN wireguard_public_key TEXT")
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE devices ADD COLUMN last_remote_ip TEXT")
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE devices ADD COLUMN last_ip_geo TEXT")
         .execute(&pool)
         .await;
 
@@ -732,8 +753,8 @@ async fn save_or_update_device_on(pool: &SqlitePool, device: &DeviceRecord) -> a
         crate::connection_id::ConnectionId::from_encoded(u32::from(key))?;
     }
     sqlx::query(
-        r#"INSERT INTO devices (device_id, network_code, ip, ip_type, client_type, ikev2_password, ikev2_output_subnets, ikev2_input_routes, wireguard_output_subnets, wireguard_input_routes, wireguard_dns, wireguard_private_key, wireguard_public_key, device_name, device_version, last_connect_time, tx_bytes, rx_bytes, connection_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        r#"INSERT INTO devices (device_id, network_code, ip, ip_type, client_type, ikev2_password, ikev2_output_subnets, ikev2_input_routes, wireguard_output_subnets, wireguard_input_routes, wireguard_dns, wireguard_private_key, wireguard_public_key, device_name, device_version, last_connect_time, tx_bytes, rx_bytes, connection_id, last_remote_ip, last_ip_geo)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(device_id, network_code) DO UPDATE SET
                ip = excluded.ip,
                connection_id = excluded.connection_id,
@@ -751,7 +772,9 @@ async fn save_or_update_device_on(pool: &SqlitePool, device: &DeviceRecord) -> a
                device_version = excluded.device_version,
                last_connect_time = excluded.last_connect_time,
                tx_bytes = excluded.tx_bytes,
-               rx_bytes = excluded.rx_bytes"#,
+               rx_bytes = excluded.rx_bytes,
+               last_remote_ip = COALESCE(excluded.last_remote_ip, devices.last_remote_ip),
+               last_ip_geo = COALESCE(excluded.last_ip_geo, devices.last_ip_geo)"#,
     )
     .bind(&device.device_id)
     .bind(&device.network_code)
@@ -774,10 +797,61 @@ async fn save_or_update_device_on(pool: &SqlitePool, device: &DeviceRecord) -> a
     .bind(if device.client_type == ClientType::RemoteDesktop {
         Some(i64::from(u32::from(device.ip.as_deref().context("远程设备缺少连接 ID")?.parse::<Ipv4Addr>()?)))
     } else { None })
+    .bind(&device.last_remote_ip)
+    .bind(
+        device
+            .last_ip_geo
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?,
+    )
     .execute(pool)
     .await
     .context("Failed to save or update device")?;
 
+    Ok(())
+}
+
+pub async fn update_device_remote_info(
+    network_code: &str,
+    device_id: &str,
+    last_remote_ip: Option<&str>,
+    last_ip_geo: Option<Option<&crate::utils::ip_geo::IpGeoInfo>>,
+) -> anyhow::Result<()> {
+    let Some(pool) = DB_POOL.get() else {
+        return Ok(());
+    };
+    match last_ip_geo {
+        Some(geo_opt) => {
+            let geo_json = geo_opt.map(serde_json::to_string).transpose()?;
+            sqlx::query(
+                r#"UPDATE devices
+                   SET last_remote_ip = COALESCE(?, last_remote_ip),
+                       last_ip_geo = ?
+                   WHERE network_code = ? AND device_id = ?"#,
+            )
+            .bind(last_remote_ip)
+            .bind(geo_json)
+            .bind(network_code)
+            .bind(device_id)
+            .execute(pool)
+            .await
+            .context("Failed to update device remote IP info")?;
+        }
+        None => {
+            sqlx::query(
+                r#"UPDATE devices
+                   SET last_remote_ip = COALESCE(?, last_remote_ip)
+                   WHERE network_code = ? AND device_id = ?"#,
+            )
+            .bind(last_remote_ip)
+            .bind(network_code)
+            .bind(device_id)
+            .execute(pool)
+            .await
+            .context("Failed to update device remote IP")?;
+        }
+    }
     Ok(())
 }
 
@@ -829,7 +903,7 @@ pub async fn get_device(
 
     let row_option = sqlx::query(
         r#"SELECT device_id, network_code, ip, connection_id, ip_type, client_type, ikev2_password, ikev2_output_subnets, ikev2_input_routes, wireguard_output_subnets, wireguard_input_routes, wireguard_dns, wireguard_private_key, wireguard_public_key, device_name, device_version, last_connect_time,
-           COALESCE(tx_bytes, 0) as tx_bytes, COALESCE(rx_bytes, 0) as rx_bytes
+           COALESCE(tx_bytes, 0) as tx_bytes, COALESCE(rx_bytes, 0) as rx_bytes, last_remote_ip, last_ip_geo
            FROM devices WHERE network_code = ? AND device_id = ?"#,
     )
     .bind(network_code)
@@ -858,6 +932,8 @@ pub async fn get_device(
             last_connect_time: row.get("last_connect_time"),
             tx_bytes: row.get("tx_bytes"),
             rx_bytes: row.get("rx_bytes"),
+            last_remote_ip: row.try_get("last_remote_ip")?,
+            last_ip_geo: decode_optional_json_column(&row, "last_ip_geo")?,
         })),
         None => Ok(None),
     }
@@ -870,7 +946,7 @@ pub async fn load_all_devices(network_code: &str) -> anyhow::Result<Vec<DeviceRe
 
     let records: Vec<DeviceRecord> = sqlx::query(
         r#"SELECT device_id, network_code, ip, connection_id, ip_type, client_type, ikev2_password, ikev2_output_subnets, ikev2_input_routes, wireguard_output_subnets, wireguard_input_routes, wireguard_dns, wireguard_private_key, wireguard_public_key, device_name, device_version, last_connect_time,
-           COALESCE(tx_bytes, 0) as tx_bytes, COALESCE(rx_bytes, 0) as rx_bytes
+           COALESCE(tx_bytes, 0) as tx_bytes, COALESCE(rx_bytes, 0) as rx_bytes, last_remote_ip, last_ip_geo
            FROM devices WHERE network_code = ?"#,
     )
     .bind(network_code)
@@ -895,6 +971,8 @@ pub async fn load_all_devices(network_code: &str) -> anyhow::Result<Vec<DeviceRe
             last_connect_time: row.try_get("last_connect_time")?,
             tx_bytes: row.try_get("tx_bytes")?,
             rx_bytes: row.try_get("rx_bytes")?,
+            last_remote_ip: row.try_get("last_remote_ip")?,
+            last_ip_geo: decode_optional_json_column(&row, "last_ip_geo")?,
         }))
     })
     .try_collect()
@@ -910,7 +988,7 @@ pub async fn load_all_ikev2_devices() -> anyhow::Result<Vec<DeviceRecord>> {
     };
     let rows = sqlx::query(
         r#"SELECT device_id, network_code, ip, connection_id, ip_type, client_type, ikev2_password, ikev2_output_subnets, ikev2_input_routes, wireguard_output_subnets, wireguard_input_routes, wireguard_dns, wireguard_private_key, wireguard_public_key, device_name, device_version, last_connect_time,
-           COALESCE(tx_bytes, 0) as tx_bytes, COALESCE(rx_bytes, 0) as rx_bytes
+           COALESCE(tx_bytes, 0) as tx_bytes, COALESCE(rx_bytes, 0) as rx_bytes, last_remote_ip, last_ip_geo
            FROM devices WHERE client_type = 1"#,
     )
     .fetch_all(pool)
@@ -937,6 +1015,8 @@ pub async fn load_all_ikev2_devices() -> anyhow::Result<Vec<DeviceRecord>> {
                 last_connect_time: row.try_get("last_connect_time")?,
                 tx_bytes: row.try_get("tx_bytes")?,
                 rx_bytes: row.try_get("rx_bytes")?,
+                last_remote_ip: row.try_get("last_remote_ip")?,
+                last_ip_geo: decode_optional_json_column(&row, "last_ip_geo")?,
             })
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()
@@ -949,7 +1029,7 @@ pub async fn load_all_wireguard_devices() -> anyhow::Result<Vec<DeviceRecord>> {
     };
     let rows = sqlx::query(
         r#"SELECT device_id, network_code, ip, connection_id, ip_type, client_type, ikev2_password, ikev2_output_subnets, ikev2_input_routes, wireguard_output_subnets, wireguard_input_routes, wireguard_dns, wireguard_private_key, wireguard_public_key, device_name, device_version, last_connect_time,
-           COALESCE(tx_bytes, 0) as tx_bytes, COALESCE(rx_bytes, 0) as rx_bytes
+           COALESCE(tx_bytes, 0) as tx_bytes, COALESCE(rx_bytes, 0) as rx_bytes, last_remote_ip, last_ip_geo
            FROM devices WHERE client_type = 2"#,
     )
     .fetch_all(pool)
@@ -976,6 +1056,8 @@ pub async fn load_all_wireguard_devices() -> anyhow::Result<Vec<DeviceRecord>> {
                 last_connect_time: row.try_get("last_connect_time")?,
                 tx_bytes: row.try_get("tx_bytes")?,
                 rx_bytes: row.try_get("rx_bytes")?,
+                last_remote_ip: row.try_get("last_remote_ip")?,
+                last_ip_geo: decode_optional_json_column(&row, "last_ip_geo")?,
             })
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()
@@ -1890,6 +1972,8 @@ mod tests {
             last_connect_time: 0,
             tx_bytes: 0,
             rx_bytes: 0,
+            last_remote_ip: None,
+            last_ip_geo: None,
         };
         super::save_or_update_device_on(&pool, &record("a", "group", "001"))
             .await

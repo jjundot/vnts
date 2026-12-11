@@ -695,11 +695,23 @@ impl Engine {
                 self.eap_pending.insert(key, pending);
             }
             EapEvent::Established(response) => {
+                // Enforce source IP whitelist only after EAP-MSCHAPv2 authentication succeeds.
+                let known_geo = self
+                    .control
+                    .check_source_ip_access(peer.ip())
+                    .await
+                    .map_err(|reason| anyhow::anyhow!("源 IP 不在白名单中: {reason}"))?;
                 let response = response.context("EAP responder omitted final response")?;
                 let session = pending
                     .session
                     .take()
                     .context("EAP completed without an address")?;
+                self.control.record_device_remote_ip(
+                    &session.network_code,
+                    &session.device_id,
+                    peer.ip(),
+                    known_geo,
+                );
                 let receiver = pending.receiver.take().context("EAP receiver missing")?;
                 let peer_spi = pending
                     .responder

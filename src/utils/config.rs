@@ -23,6 +23,10 @@ pub struct ConfigFile {
     pub white_list: HashSet<String>,
     #[serde(default)]
     pub white_list_patterns: HashSet<String>,
+    #[serde(default)]
+    pub source_ip_whitelist: crate::utils::ip_geo::SourceIpWhitelistConfig,
+    #[serde(default)]
+    pub ip_geo: crate::utils::ip_geo::IpGeoConfig,
     pub lease_duration: u64,
     pub web_bind: Option<SocketAddr>,
     pub username: Option<String>,
@@ -219,6 +223,8 @@ impl Default for ConfigFile {
             group_types: Default::default(),
             white_list: Default::default(),
             white_list_patterns: Default::default(),
+            source_ip_whitelist: Default::default(),
+            ip_geo: Default::default(),
             lease_duration: 24 * 60 * 60,
             web_bind: Some("[::]:29871".parse().unwrap()),
             username: Some("admin".to_string()),
@@ -270,6 +276,8 @@ impl ConfigFile {
         for pattern in &self.white_list_patterns {
             validate_network_pattern(pattern)?;
         }
+        self.source_ip_whitelist.validate()?;
+        self.ip_geo.validate()?;
         if let Some(ikev2) = &self.ikev2 {
             ikev2.validate()?;
         }
@@ -443,6 +451,66 @@ pub fn update_white_list(
     }
 
     persist_document(path, document.to_string())
+}
+
+pub fn update_source_ip_whitelist(
+    path: &Path,
+    config: &crate::utils::ip_geo::SourceIpWhitelistConfig,
+) -> anyhow::Result<crate::utils::ip_geo::SourceIpWhitelistConfig> {
+    let normalized = config.validate()?;
+    let content = std::fs::read_to_string(path)?;
+    let mut document = content.parse::<DocumentMut>()?;
+    if !document
+        .get("source_ip_whitelist")
+        .is_some_and(Item::is_table)
+    {
+        let mut table = Table::new();
+        table.set_implicit(false);
+        document["source_ip_whitelist"] = Item::Table(table);
+    }
+    let table = document["source_ip_whitelist"]
+        .as_table_mut()
+        .expect("source_ip_whitelist table initialized");
+    let cidrs = normalized
+        .cidrs
+        .iter()
+        .map(String::as_str)
+        .collect::<Array>();
+    let regions = normalized
+        .regions
+        .iter()
+        .map(String::as_str)
+        .collect::<Array>();
+    table["cidrs"] = Item::Value(Value::Array(cidrs));
+    table["regions"] = Item::Value(Value::Array(regions));
+    persist_document(path, document.to_string())?;
+    Ok(normalized)
+}
+
+pub fn update_ip_geo_config(
+    path: &Path,
+    config: &crate::utils::ip_geo::IpGeoConfig,
+) -> anyhow::Result<crate::utils::ip_geo::IpGeoConfig> {
+    let normalized = config.validate()?;
+    let content = std::fs::read_to_string(path)?;
+    let mut document = content.parse::<DocumentMut>()?;
+    if !document.get("ip_geo").is_some_and(Item::is_table) {
+        let mut table = Table::new();
+        table.set_implicit(false);
+        document["ip_geo"] = Item::Table(table);
+    }
+    let table = document["ip_geo"]
+        .as_table_mut()
+        .expect("ip_geo table initialized");
+    table["enabled"] = Item::Value(Value::from(normalized.enabled));
+    table["ip2region_path"] = Item::Value(Value::from(normalized.ip2region_path.as_str()));
+    table["ip2region_url"] = Item::Value(Value::from(normalized.ip2region_url.as_str()));
+    table["update_interval_hours"] =
+        Item::Value(Value::from(normalized.update_interval_hours as i64));
+    table["geolite2_path"] = Item::Value(Value::from(normalized.geolite2_path.as_str()));
+    table["tencent_lbs_key"] = Item::Value(Value::from(normalized.tencent_lbs_key.as_str()));
+    persist_document(path, document.to_string())?;
+    Ok(normalized)
 }
 
 pub fn load_ikev2_config(path: &Path) -> anyhow::Result<Option<Ikev2Config>> {
@@ -651,6 +719,19 @@ network = "10.26.0.0/24"
 white_list = []
 # 通配符规则，* 可位于任意位置，例如 "office-*" 或 "*-vpn"；两份列表均为空时允许所有网络
 white_list_patterns = []
+# 客户端源 IP 白名单（可选；cidrs 和 regions 均为空时允许全部来源 IP，仅限制隧道接入不影响 Web 管理端）
+# [source_ip_whitelist]
+# cidrs = ["1.2.3.4/32", "114.80.0.0/16"]
+# regions = ["Shanghai", "上海"]
+# 离线归属地查询与地区限制（默认不启用；启用后支持 ip2region 首次下载与自动更新，可选挂载 GeoLite2-City.mmdb）
+# [ip_geo]
+# enabled = false
+# ip2region_path = "data/ip2region_v4.xdb"
+# ip2region_url = "https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb"
+# update_interval_hours = 168
+# geolite2_path = ""
+# # 可选：腾讯位置服务 IP 定位 Key（默认留空不启用；本地库不存在或地区不匹配时兜底查询）
+# tencent_lbs_key = ""
 # IP租约时长，单位秒，默认24小时，离线超过这个时间IP就会被回收
 lease_duration = 86400
 # Web管理端绑定地址，不写则不启用web服务

@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { Link2, Radio, ShieldCheck, Waves } from '@lucide/vue'
+import { Globe, Link2, Radio, ShieldCheck, Waves } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import Ikev2ServiceSettings from '@/components/Ikev2ServiceSettings.vue'
 import NetworkAccessSettings from '@/components/NetworkAccessSettings.vue'
+import SourceIpWhitelistSettings from '@/components/SourceIpWhitelistSettings.vue'
 import WireGuardServiceSettings from '@/components/WireGuardServiceSettings.vue'
 import ClientAccessSettings from '@/components/ClientAccessSettings.vue'
 import { useSettingsNavigation } from '@/composables/useSettingsNavigation'
@@ -15,12 +16,13 @@ const { sectionStates, hasUnsavedChanges, updateSectionState } = useSettingsNavi
 
 const sections = [
   { id: 'access-control' as const, label: '访问控制', description: '网络编码白名单', icon: ShieldCheck },
+  { id: 'source-ip-whitelist' as const, label: '源 IP 白名单', description: 'CIDR 与地区限制', icon: Globe },
   { id: 'client-access' as const, label: '客户端接入', description: '订阅链接公网端点', icon: Link2 },
   { id: 'ikev2' as const, label: 'IKEv2 服务', description: '连接、端口与证书', icon: Radio },
   { id: 'wireguard' as const, label: 'WireGuard', description: 'UDP 接入与密钥', icon: Waves },
 ]
 
-const activeSection = computed<SettingsSectionId>(() => ['client-access', 'ikev2', 'wireguard'].includes(String(route.query.section)) ? route.query.section as SettingsSectionId : 'access-control')
+const activeSection = computed<SettingsSectionId>(() => ['source-ip-whitelist', 'client-access', 'ikev2', 'wireguard'].includes(String(route.query.section)) ? route.query.section as SettingsSectionId : 'access-control')
 
 function selectSection(section: SettingsSectionId) {
   if (section === activeSection.value) return
@@ -40,7 +42,7 @@ function handleBeforeUnload(event: BeforeUnloadEvent) {
 watch(
   () => route.query.section,
   (value) => {
-    if (value === 'access-control' || value === 'client-access' || value === 'ikev2' || value === 'wireguard') return
+    if (value === 'access-control' || value === 'source-ip-whitelist' || value === 'client-access' || value === 'ikev2' || value === 'wireguard') return
     void router.replace({ query: { ...route.query, section: 'access-control' } })
   },
   { immediate: true },
@@ -74,6 +76,7 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', handleBeforeUnl
 
     <main class="min-w-0">
       <NetworkAccessSettings v-show="activeSection === 'access-control'" @state="updateSectionState('access-control', $event)" />
+      <SourceIpWhitelistSettings v-show="activeSection === 'source-ip-whitelist'" @state="updateSectionState('source-ip-whitelist', $event)" />
       <ClientAccessSettings v-show="activeSection === 'client-access'" @state="updateSectionState('client-access', $event)" />
       <Ikev2ServiceSettings v-show="activeSection === 'ikev2'" @state="updateSectionState('ikev2', $event)" />
       <WireGuardServiceSettings v-show="activeSection === 'wireguard'" @state="updateSectionState('wireguard', $event)" />

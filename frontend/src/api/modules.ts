@@ -7,6 +7,9 @@ import type {
   LoginResult,
   NetworkInfo,
   NetworkWhitelistSettings,
+  SourceIpWhitelistSettings,
+  IpGeoConfig,
+  IpGeoSettingsResponse,
   PeerServersResponse,
   PortMapping,
   PortMappingConfig,
@@ -108,6 +111,23 @@ export const settingsApi = {
     request<NetworkWhitelistSettings>('/settings/network-whitelist', {
       method: 'PUT',
       body: payload,
+    }),
+  getSourceIpWhitelist: () =>
+    request<SourceIpWhitelistSettings>('/settings/source-ip-whitelist'),
+  updateSourceIpWhitelist: (payload: SourceIpWhitelistSettings) =>
+    request<SourceIpWhitelistSettings>('/settings/source-ip-whitelist', {
+      method: 'PUT',
+      body: payload,
+    }),
+  getIpGeo: () => request<IpGeoSettingsResponse>('/settings/ip-geo'),
+  updateIpGeo: (payload: IpGeoConfig) =>
+    request<IpGeoSettingsResponse>('/settings/ip-geo', {
+      method: 'PUT',
+      body: payload,
+    }),
+  triggerIpGeoUpdate: () =>
+    request<IpGeoSettingsResponse>('/settings/ip-geo/update', {
+      method: 'POST',
     }),
   getIkev2: () => request<Ikev2ServiceInfo>('/settings/ikev2'),
   updateIkev2: (payload: UpdateIkev2ServicePayload) =>
