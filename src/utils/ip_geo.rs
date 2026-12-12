@@ -50,15 +50,20 @@ fn default_ip2region_url() -> String {
     DEFAULT_IP2REGION_URL.to_string()
 }
 
+const fn default_ip_geo_enabled() -> bool {
+    true
+}
+
 const fn default_update_interval_hours() -> u64 {
     DEFAULT_UPDATE_INTERVAL_HOURS
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct IpGeoConfig {
-    /// Whether offline IP geolocation lookup & region whitelist enforcement are enabled.
-    /// Defaults to `false` (disabled: zero download, zero DB load, zero lookup).
-    #[serde(default)]
+    /// Whether IP geolocation lookup (for device display & optional region whitelist) is enabled.
+    /// Defaults to `true` so client exit IP regions are displayed out of the box even when
+    /// `source_ip_whitelist.regions` is empty (no access restriction).
+    #[serde(default = "default_ip_geo_enabled")]
     pub enabled: bool,
     /// Local filesystem path for the ip2region `.xdb` file.
     #[serde(default = "default_ip2region_path")]
@@ -81,7 +86,7 @@ pub struct IpGeoConfig {
 impl Default for IpGeoConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: default_ip_geo_enabled(),
             ip2region_path: default_ip2region_path(),
             ip2region_url: default_ip2region_url(),
             update_interval_hours: default_update_interval_hours(),
@@ -941,7 +946,10 @@ impl IpGeoService {
     pub fn new() -> Self {
         Self {
             state: Arc::new(RwLock::new(IpGeoState {
-                config: IpGeoConfig::default(),
+                config: IpGeoConfig {
+                    enabled: false,
+                    ..IpGeoConfig::default()
+                },
                 ip2region: None,
                 ip2region_updated_at: None,
                 geolite2: None,
@@ -2281,8 +2289,13 @@ mod tests {
 
         let service = IpGeoService::new();
 
-        // Default config has enabled=false (the exact path executed on startup).
-        let disabled = service.apply_config(IpGeoConfig::default()).unwrap();
+        let disabled_cfg = IpGeoConfig {
+            enabled: false,
+            ..IpGeoConfig::default()
+        };
+
+        // Explicitly disabled config must not deadlock.
+        let disabled = service.apply_config(disabled_cfg.clone()).unwrap();
         assert!(!disabled.enabled);
         assert!(!disabled.ready);
         assert!(!disabled.ip2region_loaded);
@@ -2302,7 +2315,7 @@ mod tests {
         assert!(enabled.ready);
         assert!(enabled.ip2region_loaded);
 
-        let disabled_again = service.apply_config(IpGeoConfig::default()).unwrap();
+        let disabled_again = service.apply_config(disabled_cfg).unwrap();
         assert!(!disabled_again.enabled);
         assert!(!disabled_again.ready);
         assert!(!disabled_again.ip2region_loaded);

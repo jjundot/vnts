@@ -317,6 +317,31 @@ function formatGeoLocation(group: DeviceGroup): string | null {
   return geo.raw_location?.trim() || null
 }
 
+function formatCompactGeoRegion(group: DeviceGroup): string | null {
+  const geo = group.ipGeo
+  if (!geo) return null
+  if (geo.country_code === 'LOCAL') return '局域网'
+  if (geo.raw_location?.trim()) {
+    const tokens = geo.raw_location
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+    const deduped: string[] = []
+    for (const token of tokens) {
+      if (deduped[deduped.length - 1] !== token) {
+        deduped.push(token)
+      }
+    }
+    if (deduped[0] === '中国' && deduped.length > 1) {
+      return deduped.slice(1).join(' ')
+    }
+    if (deduped.length > 0) {
+      return deduped.join(' ')
+    }
+  }
+  return formatGeoLocation(group)
+}
+
 function showIpGeoToast(group: DeviceGroup) {
   if (!group.remoteIp) return
   const geo = group.ipGeo
@@ -756,15 +781,22 @@ async function executeDelete() {
                       （当前使用：{{ differingSessionIp(group) }}）
                     </span>
                   </div>
-                  <button
-                    v-if="group.remoteIp"
-                    type="button"
-                    class="mt-0.5 text-[11px] leading-4 text-slate-400 transition hover:text-blue-600 dark:text-slate-500 dark:hover:text-blue-400"
-                    :title="group.hasOnline ? '点击复制公网 IP' : '最近一次连接公网 IP（点击复制）'"
-                    @click.stop="copyCredential(group.remoteIp)"
-                  >
-                    {{ group.remoteIp }}
-                  </button>
+                  <div v-if="group.remoteIp" class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] leading-4">
+                    <button
+                      type="button"
+                      class="text-slate-400 transition hover:text-blue-600 dark:text-slate-500 dark:hover:text-blue-400"
+                      :title="group.hasOnline ? '点击复制公网 IP' : '最近一次连接公网 IP（点击复制）'"
+                      @click.stop="copyCredential(group.remoteIp)"
+                    >
+                      {{ group.remoteIp }}
+                    </button>
+                    <span
+                      v-if="formatCompactGeoRegion(group)"
+                      class="rounded bg-slate-100 px-1.5 py-0.5 font-sans text-[10px] leading-none font-medium text-slate-600 dark:bg-slate-700/80 dark:text-slate-300"
+                    >
+                      {{ formatCompactGeoRegion(group) }}
+                    </span>
+                  </div>
                 </div>
               </td>
               <td v-if="!isRemote" class="px-4 py-3">

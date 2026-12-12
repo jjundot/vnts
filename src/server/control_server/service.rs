@@ -3241,6 +3241,65 @@ impl ControlService {
             }
         };
 
+        if self.ip_geo.is_enabled() {
+            let mem_state = self.network_state_provider.get(network_code);
+            let has_tencent = self.ip_geo.has_tencent_fallback();
+            for dev in &mut devices {
+                if dev.ip_geo.is_some() {
+                    continue;
+                }
+                let Some(remote_ip_str) = dev.remote_ip.as_deref() else {
+                    continue;
+                };
+                let Ok(parsed_ip) = remote_ip_str.parse::<IpAddr>() else {
+                    continue;
+                };
+                let normalized_ip = crate::utils::ip_geo::normalize_ip(parsed_ip);
+                if let Some(geo) = self.ip_geo.lookup(normalized_ip) {
+                    dev.ip_geo = Some(geo.clone());
+                    if let Some(ref state) = mem_state {
+                        state.set_device_ip_geo(&dev.device_id, remote_ip_str, geo.clone());
+                    }
+                    let nc = network_code.to_string();
+                    let did = dev.device_id.clone();
+                    let ip_owned = remote_ip_str.to_string();
+                    tokio::spawn(async move {
+                        let _ = db::update_device_remote_info(
+                            &nc,
+                            &did,
+                            Some(&ip_owned),
+                            Some(Some(&geo)),
+                        )
+                        .await;
+                    });
+                } else if has_tencent {
+                    let service = self.clone();
+                    let nc = network_code.to_string();
+                    let did = dev.device_id.clone();
+                    let ip_owned = remote_ip_str.to_string();
+                    tokio::spawn(async move {
+                        let Some(geo) = service.ip_geo.lookup_tencent_lbs(normalized_ip).await else {
+                            return;
+                        };
+                        let updated = service
+                            .network_state_provider
+                            .get(&nc)
+                            .map(|state| state.set_device_ip_geo(&did, &ip_owned, geo.clone()))
+                            .unwrap_or(true);
+                        if updated {
+                            let _ = db::update_device_remote_info(
+                                &nc,
+                                &did,
+                                Some(&ip_owned),
+                                Some(Some(&geo)),
+                            )
+                            .await;
+                        }
+                    });
+                }
+            }
+        }
+
         if let Some(peer_manager) = self.peer_manager.read().as_ref() {
             let remote_devices = peer_manager.get_remote_devices(network_code);
 
@@ -5759,5 +5818,63 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn device_list_resolves_ip_geo_without_region_whitelist() {
+        let service = ControlService::new(
+            "10.26.0.0/24".parse().unwrap(),
+            HashMap::new(),
+            HashSet::new(),
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+
+        // Register a device while ip_geo is still not ready (e.g. before offline DB finishes loading),
+        // with NO source IP / region whitelist configured at all.
+        let (tx, _rx) = mpsc::channel(128);
+        let req = registration("geo-display-net", "dev-1");
+        let _session = service
+            .register_with_remote_ip(req, tx, Some("114.80.1.2".parse().unwrap()))
+            .await
+            .unwrap();
+
+        let before = service.get_device_info("geo-display-net").await.unwrap();
+        assert_eq!(before[0].remote_ip.as_deref(), Some("114.80.1.2"));
+        assert!(before[0].ip_geo.is_none());
+
+        // Now enable ip_geo (still with empty source_ip_whitelist -> no access restriction).
+        service
+            .apply_ip_geo_config(crate::utils::ip_geo::IpGeoConfig {
+                enabled: true,
+                ip2region_path: "nonexistent-test.xdb".to_string(),
+                ip2region_url: String::new(),
+                update_interval_hours: 0,
+                geolite2_path: String::new(),
+                tencent_lbs_key: String::new(),
+            })
+            .unwrap();
+        service.ip_geo_service().inject_test_geo(
+            "114.80.1.2".parse().unwrap(),
+            crate::utils::ip_geo::IpGeoInfo {
+                ip: "114.80.1.2".to_string(),
+                country: Some("China".to_string()),
+                country_code: Some("CN".to_string()),
+                region: Some("Shanghai".to_string()),
+                city: Some("Shanghai".to_string()),
+                adcode: Some("310000".to_string()),
+                org: Some("China Telecom".to_string()),
+                timezone: None,
+                raw_location: Some("中国 上海市 上海市".to_string()),
+                provider: "ip2region".to_string(),
+            },
+        );
+
+        // Device list lazily resolves and returns ip_geo even without reconnect or region restriction.
+        let after = service.get_device_info("geo-display-net").await.unwrap();
+        let geo = after[0].ip_geo.as_ref().expect("ip_geo should be backfilled");
+        assert_eq!(geo.adcode.as_deref(), Some("310000"));
+        assert_eq!(geo.city.as_deref(), Some("Shanghai"));
     }
 }

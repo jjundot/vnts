@@ -724,9 +724,9 @@ white_list_patterns = []
 # [source_ip_whitelist]
 # cidrs = ["1.2.3.4/32", "114.80.0.0/16"]
 # regions = ["310000", "440000", "330100"]
-# 离线归属地查询与地区限制（默认不启用；启用后支持 ip2region 首次下载与自动更新，可选挂载 GeoLite2-City.mmdb）
+# 离线归属地查询与地区限制（默认开启，即使未配置地域白名单也会在设备列表展示客户端公网出口地区；支持 ip2region 自动下载与更新，可选挂载 GeoLite2-City.mmdb）
 # [ip_geo]
-# enabled = false
+# enabled = true
 # ip2region_path = "data/ip2region_v4.xdb"
 # ip2region_url = "https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb"
 # update_interval_hours = 168

@@ -42,7 +42,7 @@ const ruleModes = [
 type RuleMode = keyof SourceIpWhitelistSettings
 
 const defaultGeoConfig = (): IpGeoConfig => ({
-  enabled: false,
+  enabled: true,
   ip2region_path: 'data/ip2region_v4.xdb',
   ip2region_url: 'https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb',
   update_interval_hours: 168,
@@ -281,8 +281,8 @@ onMounted(loadSettings)
             </p>
             <details class="help-details mt-2">
               <summary>工作原理与默认行为</summary>
-              <p>归属地功能默认关闭：关闭时不下载数据库、不占用内存、不校验地区规则（仅配置的 CIDR 白名单生效）。</p>
-              <p>启用后，首次若本地不存在 ip2region.xdb 将自动从配置 URL 下载，并按设定周期后台更新；客户端仅在建连/换 IP 时微秒级查本地库，不向外部发查询请求。若配置了地区白名单且归属地不匹配或库未就绪，则拒绝客户端连接（局域网/回环 IP 默认放行）。</p>
+              <p>归属地查询默认开启：即使未配置任何地域限制规则，设备列表也会自动展示客户端公网出口 IP 所属地区，且不会拦截任何客户端。</p>
+              <p>首次启动若本地不存在 ip2region.xdb 将在后台自动下载并按周期更新；客户端建连或换 IP 时微秒级查本地库。只有下方配置了地区白名单规则时才会执行地域拦截（局域网/回环 IP 默认放行）。</p>
             </details>
           </div>
         </div>
