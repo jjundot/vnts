@@ -728,7 +728,7 @@ white_list_patterns = []
 # [ip_geo]
 # enabled = true
 # ip2region_path = "data/ip2region_v4.xdb"
-# ip2region_url = "https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb"
+# ip2region_url = "https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb"
 # update_interval_hours = 168
 # geolite2_path = ""
 # # 可选：腾讯位置服务 IP 定位 Key（默认留空不启用；本地库不存在或地区不匹配时兜底查询）

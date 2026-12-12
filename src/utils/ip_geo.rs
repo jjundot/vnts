@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_IP2REGION_PATH: &str = "data/ip2region_v4.xdb";
 pub const DEFAULT_IP2REGION_URL: &str =
-    "https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb";
+    "https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb";
 pub const DEFAULT_UPDATE_INTERVAL_HOURS: u64 = 168;
 
 const TENCENT_LBS_TIMEOUT: Duration = Duration::from_secs(5);

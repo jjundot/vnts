@@ -44,7 +44,7 @@ type RuleMode = keyof SourceIpWhitelistSettings
 const defaultGeoConfig = (): IpGeoConfig => ({
   enabled: true,
   ip2region_path: 'data/ip2region_v4.xdb',
-  ip2region_url: 'https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb',
+  ip2region_url: 'https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb',
   update_interval_hours: 168,
   geolite2_path: '',
   tencent_lbs_key: '',
@@ -361,7 +361,7 @@ onMounted(loadSettings)
               v-model="geoConfig.ip2region_url"
               type="text"
               class="field w-full font-mono text-xs"
-              placeholder="https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb"
+              placeholder="https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb"
             />
           </div>
           <div class="sm:col-span-2">
