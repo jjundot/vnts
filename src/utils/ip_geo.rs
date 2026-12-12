@@ -990,12 +990,14 @@ impl IpGeoService {
         }
 
         if !config.enabled {
-            let mut state = self.state.write();
-            state.config = config;
-            state.ip2region = None;
-            state.ip2region_updated_at = None;
-            state.geolite2 = None;
-            state.last_error = None;
+            {
+                let mut state = self.state.write();
+                state.config = config;
+                state.ip2region = None;
+                state.ip2region_updated_at = None;
+                state.geolite2 = None;
+                state.last_error = None;
+            }
             return Ok(self.status());
         }
 
@@ -2429,6 +2431,52 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn apply_config_disabled_does_not_deadlock_and_clears_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let xdb_path = dir.path().join("test.xdb");
+        std::fs::write(
+            &xdb_path,
+            build_synthetic_xdb_v4(&[(
+                Ipv4Addr::new(114, 80, 0, 0),
+                Ipv4Addr::new(114, 80, 255, 255),
+                "中国|0|上海市|上海市|电信",
+            )]),
+        )
+        .unwrap();
+
+        let service = IpGeoService::new();
+
+        // Default config has enabled=false (the exact path executed on startup).
+        let disabled = service.apply_config(IpGeoConfig::default()).unwrap();
+        assert!(!disabled.enabled);
+        assert!(!disabled.ready);
+        assert!(!disabled.ip2region_loaded);
+
+        // Enable, verify loaded, then disable again.
+        let enabled = service
+            .apply_config(IpGeoConfig {
+                enabled: true,
+                ip2region_path: xdb_path.to_string_lossy().into_owned(),
+                ip2region_url: String::new(),
+                update_interval_hours: 0,
+                geolite2_path: String::new(),
+                tencent_lbs_key: String::new(),
+            })
+            .unwrap();
+        assert!(enabled.enabled);
+        assert!(enabled.ready);
+        assert!(enabled.ip2region_loaded);
+
+        let disabled_again = service.apply_config(IpGeoConfig::default()).unwrap();
+        assert!(!disabled_again.enabled);
+        assert!(!disabled_again.ready);
+        assert!(!disabled_again.ip2region_loaded);
+        assert_eq!(disabled_again.ip2region_size_bytes, 0);
+        assert!(disabled_again.ip2region_updated_at.is_none());
+        assert!(disabled_again.last_error.is_none());
     }
 
     #[tokio::test]
