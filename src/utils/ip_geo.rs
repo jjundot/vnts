@@ -149,6 +149,8 @@ pub struct IpGeoInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub city: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adcode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
@@ -165,6 +167,7 @@ impl IpGeoInfo {
             country_code: Some("LOCAL".to_string()),
             region: None,
             city: None,
+            adcode: None,
             org: Some("Local / Private Network".to_string()),
             timezone: None,
             raw_location: None,
@@ -200,62 +203,36 @@ impl IpGeoInfo {
         parts.join(", ")
     }
 
-    /// Checks whether this geolocation record matches a user-configured region
-    /// rule (e.g. "Shanghai", "Shang Hai", "SHANGHAI", "上海", "上海市", "Xi'an", "Xian", "CN").
+    /// Checks whether this geolocation record matches a strict region code rule:
+    /// - Official 6-digit China GB/T 2260 `adcode` (e.g. `"440000"` matches any IP in Guangdong;
+    ///   `"440300"` matches Shenzhen; `"440305"` matches Nanshan District).
+    /// - 2-letter ISO 3166-1 alpha-2 country code (e.g. `"CN"`, `"US"`, `"JP"`).
     pub fn matches_region(&self, raw_rule: &str) -> bool {
         let rule = raw_rule.trim();
         if rule.is_empty() {
             return false;
         }
-        let candidates = expand_region_aliases(rule);
-        let country_code = self
-            .country_code
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase());
 
-        let mut raw_fields: Vec<&str> = [
-            self.city.as_deref(),
-            self.region.as_deref(),
-            self.country.as_deref(),
-            self.raw_location.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|s| !s.trim().is_empty())
-        .collect();
-        if let Some(raw) = self.raw_location.as_deref() {
-            raw_fields.extend(raw.split_whitespace());
+        if crate::utils::china_divisions::is_adcode(rule) {
+            return self
+                .adcode
+                .as_deref()
+                .is_some_and(|cand| crate::utils::china_divisions::adcode_matches(rule, cand));
         }
 
-        let normalized_fields: Vec<(String, String)> = raw_fields
-            .into_iter()
-            .map(|f| (normalize_geo_text(f), compact_geo_key(f)))
-            .filter(|(norm, compact)| !norm.is_empty() || !compact.is_empty())
-            .collect();
-
-        for candidate in candidates {
-            let cand_norm = normalize_geo_text(&candidate);
-            let cand_compact = compact_geo_key(&candidate);
-            if cand_norm.is_empty() && cand_compact.is_empty() {
-                continue;
-            }
-            if cand_compact.len() == 2 && cand_compact.is_ascii() {
-                if country_code.as_deref() == Some(cand_compact.as_str()) {
-                    return true;
-                }
-                continue;
-            }
-            for (field_norm, field_compact) in &normalized_fields {
-                if field_norm == &cand_norm
-                    || (!cand_compact.is_empty() && field_compact == &cand_compact)
-                    || contains_geo_token(field_norm, &cand_norm)
-                {
-                    return true;
-                }
-            }
+        if is_iso_country_code(rule) {
+            return self
+                .country_code
+                .as_deref()
+                .is_some_and(|code| code.trim().eq_ignore_ascii_case(rule));
         }
+
         false
     }
+}
+
+fn is_iso_country_code(raw: &str) -> bool {
+    raw.len() == 2 && raw.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
 pub fn normalize_ip(ip: IpAddr) -> IpAddr {
@@ -325,10 +302,9 @@ impl SourceIpWhitelistConfig {
             if trimmed.is_empty() {
                 continue;
             }
-            validate_region_rule(trimmed)?;
-            let key = trimmed.to_lowercase();
-            if seen_regions.insert(key) {
-                regions.push(trimmed.to_string());
+            let normalized = normalize_region_rule(trimmed)?;
+            if seen_regions.insert(normalized.clone()) {
+                regions.push(normalized);
             }
         }
 
@@ -369,18 +345,23 @@ fn normalize_ip_net(net: IpNet) -> IpNet {
     }
 }
 
-pub fn validate_region_rule(raw: &str) -> anyhow::Result<()> {
+pub fn normalize_region_rule(raw: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("区域规则不能为空");
     }
-    if trimmed.len() > 64 {
-        bail!("区域规则 '{trimmed}' 长度不能超过 64 字节");
+    if crate::utils::china_divisions::is_adcode(trimmed) {
+        if crate::utils::china_divisions::lookup_by_adcode(trimmed).is_none() {
+            bail!("未知的中国行政区划码: '{trimmed}'");
+        }
+        return Ok(trimmed.to_string());
     }
-    if trimmed.chars().any(|ch| ch.is_control()) {
-        bail!("区域规则 '{trimmed}' 包含无效控制字符");
+    if is_iso_country_code(trimmed) {
+        return Ok(trimmed.to_ascii_uppercase());
     }
-    Ok(())
+    bail!(
+        "无效的区域编码: '{trimmed}'（仅支持 6 位中国行政区划码如 440000 / 330100，或 2 位 ISO 国家码如 CN / US / JP）"
+    )
 }
 
 #[derive(Debug, Clone, Default)]
@@ -714,17 +695,36 @@ pub(crate) fn parse_ip2region_record(ip: &str, raw: &str) -> Option<IpGeoInfo> {
     let country_code = explicit_iso
         .map(str::to_string)
         .or_else(|| country_raw.and_then(country_code_from_name));
+    let adcode = if matches!(
+        country_code.as_deref(),
+        Some("CN" | "HK" | "MO" | "TW")
+    ) {
+        let prov_hint = province_raw.or_else(|| {
+            country_raw.filter(|c| {
+                matches!(
+                    normalize_geo_text(c).as_str(),
+                    "香港" | "澳门" | "台湾" | "hong kong" | "macao" | "taiwan"
+                )
+            })
+        });
+        crate::utils::china_divisions::resolve_china_adcode(prov_hint, city_raw, None)
+            .map(str::to_string)
+    } else {
+        None
+    };
     let country = country_raw.map(translate_geo_to_english);
     let region = province_raw.map(translate_geo_to_english);
-    let city = city_raw.map(translate_geo_to_english).or_else(|| {
-        // For direct-controlled municipalities (e.g. `中国|上海市|0|电信|CN`), mirror region as city.
-        province_raw
-            .filter(|p| {
-                let norm = normalize_geo_text(p);
-                matches!(norm.as_str(), "北京" | "上海" | "天津" | "重庆" | "香港" | "澳门")
-            })
-            .map(translate_geo_to_english)
-    });
+    let city = city_raw
+        .map(|raw| translate_city_to_english(province_raw, raw))
+        .or_else(|| {
+            // For direct-controlled municipalities (e.g. `中国|上海市|0|电信|CN`), mirror region as city.
+            province_raw
+                .filter(|p| {
+                    let norm = normalize_geo_text(p);
+                    matches!(norm.as_str(), "北京" | "上海" | "天津" | "重庆" | "香港" | "澳门")
+                })
+                .map(translate_geo_to_english)
+        });
     let org = isp_raw.map(translate_isp_to_english);
 
     Some(IpGeoInfo {
@@ -733,6 +733,7 @@ pub(crate) fn parse_ip2region_record(ip: &str, raw: &str) -> Option<IpGeoInfo> {
         country_code,
         region,
         city,
+        adcode,
         org,
         timezone: None,
         raw_location,
@@ -763,6 +764,7 @@ struct MmdbCountry<'a> {
 
 #[derive(Deserialize)]
 struct MmdbSubdivision<'a> {
+    iso_code: Option<&'a str>,
     #[serde(borrow)]
     names: Option<MmdbNames<'a>>,
 }
@@ -853,6 +855,34 @@ impl GeoLite2Reader {
         .collect();
         let raw_location = (!zh_parts.is_empty()).then(|| zh_parts.join(" "));
 
+        let subdivision = record.subdivisions.as_ref().and_then(|list| list.first());
+        let subdivision_iso = subdivision.and_then(|s| s.iso_code);
+        let region_zh = subdivision
+            .and_then(|s| s.names.as_ref())
+            .and_then(|n| n.zh_cn);
+        let city_zh = record
+            .city
+            .as_ref()
+            .and_then(|c| c.names.as_ref())
+            .and_then(|n| n.zh_cn);
+        let adcode = match country_code.as_deref() {
+            Some("CN") => crate::utils::china_divisions::resolve_china_adcode(
+                region_zh.or(region.as_deref()),
+                city_zh.or(city.as_deref()),
+                subdivision_iso,
+            )
+            .map(str::to_string),
+            Some("HK") => Some("810000".to_string()),
+            Some("MO") => Some("820000".to_string()),
+            Some("TW") => crate::utils::china_divisions::resolve_china_adcode(
+                Some("台湾"),
+                city_zh.or(city.as_deref()),
+                Some("TW"),
+            )
+            .map(str::to_string),
+            _ => None,
+        };
+
         if country.is_none() && region.is_none() && city.is_none() && country_code.is_none() {
             return None;
         }
@@ -862,6 +892,7 @@ impl GeoLite2Reader {
             country_code,
             region,
             city,
+            adcode,
             org: None,
             timezone,
             raw_location,
@@ -1219,18 +1250,26 @@ impl IpGeoService {
                     en.org = cn.org;
                 }
                 if cn.country_code.as_deref() == Some("CN") {
-                    // Prefer ip2region's city/province accuracy for China while keeping English names.
+                    // Prefer ip2region's city/province/adcode accuracy for China while keeping English names.
                     if cn.city.is_some() {
                         en.city = cn.city;
                     }
                     if cn.region.is_some() {
                         en.region = cn.region;
                     }
+                    if cn.adcode.is_some() {
+                        en.adcode = cn.adcode;
+                    }
                     if cn.raw_location.is_some() {
                         en.raw_location = cn.raw_location;
                     }
-                } else if en.raw_location.is_none() {
-                    en.raw_location = cn.raw_location;
+                } else {
+                    if en.adcode.is_none() {
+                        en.adcode = cn.adcode;
+                    }
+                    if en.raw_location.is_none() {
+                        en.raw_location = cn.raw_location;
+                    }
                 }
                 en.provider = "GeoLite2 + ip2region".to_string();
                 Some(en)
@@ -1406,6 +1445,16 @@ pub(crate) fn parse_tencent_lbs_json(ip: &str, body: &str) -> anyhow::Result<IpG
     let province_raw = str_field("province");
     let city_raw = str_field("city");
     let district_raw = str_field("district");
+    let raw_adcode = ad_info.get("adcode").and_then(|v| {
+        if let Some(n) = v.as_i64() {
+            (n >= 100_000 && n <= 999_999).then(|| format!("{n:06}"))
+        } else {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| crate::utils::china_divisions::is_adcode(s))
+                .map(str::to_string)
+        }
+    });
 
     if nation_raw.is_none()
         && province_raw.is_none()
@@ -1422,9 +1471,21 @@ pub(crate) fn parse_tencent_lbs_json(ip: &str, body: &str) -> anyhow::Result<IpG
     let raw_location = (!raw_parts.is_empty()).then(|| raw_parts.join(" "));
 
     let country_code = nation_raw.and_then(country_code_from_name);
+    let adcode = raw_adcode.or_else(|| {
+        if matches!(country_code.as_deref(), Some("CN" | "HK" | "MO" | "TW")) {
+            crate::utils::china_divisions::resolve_china_adcode(
+                province_raw.or(nation_raw),
+                city_raw,
+                None,
+            )
+            .map(str::to_string)
+        } else {
+            None
+        }
+    });
     let country = nation_raw.map(translate_geo_to_english);
     let region = province_raw.map(translate_geo_to_english);
-    let city = city_raw.map(translate_geo_to_english);
+    let city = city_raw.map(|raw| translate_city_to_english(province_raw, raw));
 
     Ok(IpGeoInfo {
         ip: ip.to_string(),
@@ -1432,6 +1493,7 @@ pub(crate) fn parse_tencent_lbs_json(ip: &str, body: &str) -> anyhow::Result<IpG
         country_code,
         region,
         city,
+        adcode,
         org: None,
         timezone: None,
         raw_location,
@@ -1776,7 +1838,17 @@ fn translate_geo_to_english(raw: &str) -> String {
             return (*en).to_string();
         }
     }
+    if let Some(en) = crate::utils::china_divisions::lookup_china_english_name(None, raw) {
+        return en.to_string();
+    }
     raw.trim().to_string()
+}
+
+fn translate_city_to_english(province_hint: Option<&str>, raw: &str) -> String {
+    if let Some(en) = crate::utils::china_divisions::lookup_china_english_name(province_hint, raw) {
+        return en.to_string();
+    }
+    translate_geo_to_english(raw)
 }
 
 fn translate_isp_to_english(raw: &str) -> String {
@@ -1824,88 +1896,6 @@ fn normalize_geo_text(input: &str) -> String {
     s.trim().to_string()
 }
 
-/// Produces a whitespace/punctuation-stripped lowercase key so variants like
-/// `"Shang Hai"`, `"SHANGHAI"`, `"Xi'an"`, `"Xi an"`, `"Hong-Kong"`, `"上 海 市"`
-/// all normalize identically.
-fn compact_geo_key(input: &str) -> String {
-    let mut s: String = input
-        .chars()
-        .filter(|c| {
-            !c.is_whitespace()
-                && *c != '\u{3000}'
-                && !matches!(c, '\'' | '’' | '-' | '_' | '.' | ',' | '，')
-        })
-        .flat_map(|c| c.to_lowercase())
-        .collect();
-    for suffix in [
-        "特别行政区",
-        "维吾尔自治区",
-        "壮族自治区",
-        "回族自治区",
-        "自治区",
-        "自治州",
-        "省",
-        "市",
-    ] {
-        if s.ends_with(suffix) && s.len() > suffix.len() {
-            s.truncate(s.len() - suffix.len());
-            break;
-        }
-    }
-    s
-}
-
-fn contains_geo_token(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    if !needle.is_ascii() {
-        return haystack.contains(needle);
-    }
-    for (idx, _) in haystack.match_indices(needle) {
-        let before_ok = idx == 0
-            || !haystack[..idx]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric());
-        let end = idx + needle.len();
-        let after_ok = end == haystack.len()
-            || !haystack[end..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric());
-        if before_ok && after_ok {
-            return true;
-        }
-    }
-    false
-}
-
-fn expand_region_aliases(raw: &str) -> Vec<String> {
-    let base_norm = normalize_geo_text(raw);
-    let base_compact = compact_geo_key(raw);
-    let mut out = Vec::new();
-    if !base_norm.is_empty() {
-        out.push(base_norm.clone());
-    }
-    if !base_compact.is_empty() && !out.iter().any(|existing| existing == &base_compact) {
-        out.push(base_compact.clone());
-    }
-    for group in REGION_ALIAS_GROUPS {
-        let matched = group.iter().any(|alias| {
-            *alias == base_norm || (!base_compact.is_empty() && compact_geo_key(alias) == base_compact)
-        });
-        if matched {
-            for alias in *group {
-                if !out.iter().any(|existing| existing == alias) {
-                    out.push((*alias).to_string());
-                }
-            }
-        }
-    }
-    out
-}
-
 const ZH_TO_EN_GEO: &[(&str, &str)] = &[
     ("中国", "China"),
     ("香港", "Hong Kong"),
@@ -1926,207 +1916,6 @@ const ZH_TO_EN_GEO: &[(&str, &str)] = &[
     ("马来西亚", "Malaysia"),
     ("泰国", "Thailand"),
     ("越南", "Vietnam"),
-    // Chinese provinces & municipalities
-    ("北京", "Beijing"),
-    ("上海", "Shanghai"),
-    ("天津", "Tianjin"),
-    ("重庆", "Chongqing"),
-    ("广东", "Guangdong"),
-    ("浙江", "Zhejiang"),
-    ("江苏", "Jiangsu"),
-    ("福建", "Fujian"),
-    ("山东", "Shandong"),
-    ("四川", "Sichuan"),
-    ("湖北", "Hubei"),
-    ("湖南", "Hunan"),
-    ("河南", "Henan"),
-    ("河北", "Hebei"),
-    ("辽宁", "Liaoning"),
-    ("陕西", "Shaanxi"),
-    ("安徽", "Anhui"),
-    ("江西", "Jiangxi"),
-    ("广西", "Guangxi"),
-    ("云南", "Yunnan"),
-    ("贵州", "Guizhou"),
-    ("山西", "Shanxi"),
-    ("黑龙江", "Heilongjiang"),
-    ("吉林", "Jilin"),
-    ("海南", "Hainan"),
-    ("甘肃", "Gansu"),
-    ("青海", "Qinghai"),
-    ("宁夏", "Ningxia"),
-    ("新疆", "Xinjiang"),
-    ("西藏", "Tibet"),
-    ("内蒙古", "Inner Mongolia"),
-    // Major Chinese cities
-    ("深圳", "Shenzhen"),
-    ("广州", "Guangzhou"),
-    ("杭州", "Hangzhou"),
-    ("成都", "Chengdu"),
-    ("武汉", "Wuhan"),
-    ("南京", "Nanjing"),
-    ("苏州", "Suzhou"),
-    ("西安", "Xi'an"),
-    ("长沙", "Changsha"),
-    ("郑州", "Zhengzhou"),
-    ("青岛", "Qingdao"),
-    ("厦门", "Xiamen"),
-    ("宁波", "Ningbo"),
-    ("无锡", "Wuxi"),
-    ("佛山", "Foshan"),
-    ("东莞", "Dongguan"),
-    ("合肥", "Hefei"),
-    ("福州", "Fuzhou"),
-    ("济南", "Jinan"),
-    ("大连", "Dalian"),
-    ("沈阳", "Shenyang"),
-    ("哈尔滨", "Harbin"),
-    ("长春", "Changchun"),
-    ("昆明", "Kunming"),
-    ("贵阳", "Guiyang"),
-    ("南宁", "Nanning"),
-    ("南昌", "Nanchang"),
-    ("太原", "Taiyuan"),
-    ("石家庄", "Shijiazhuang"),
-    ("兰州", "Lanzhou"),
-    ("海口", "Haikou"),
-    ("三亚", "Sanya"),
-    ("珠海", "Zhuhai"),
-    ("常州", "Changzhou"),
-    ("温州", "Wenzhou"),
-    ("泉州", "Quanzhou"),
-    ("南通", "Nantong"),
-    ("徐州", "Xuzhou"),
-    ("烟台", "Yantai"),
-    ("惠州", "Huizhou"),
-    ("中山", "Zhongshan"),
-    ("嘉兴", "Jiaxing"),
-    ("金华", "Jinhua"),
-    ("绍兴", "Shaoxing"),
-    ("台州", "Taizhou"),
-    ("扬州", "Yangzhou"),
-    ("乌鲁木齐", "Urumqi"),
-    ("呼和浩特", "Hohhot"),
-    // International cities
-    ("东京", "Tokyo"),
-    ("大阪", "Osaka"),
-    ("首尔", "Seoul"),
-    ("洛杉矶", "Los Angeles"),
-    ("旧金山", "San Francisco"),
-    ("圣何塞", "San Jose"),
-    ("西雅图", "Seattle"),
-    ("纽约", "New York"),
-    ("法兰克福", "Frankfurt"),
-    ("伦敦", "London"),
-    ("台北", "Taipei"),
-    ("加利福尼亚", "California"),
-];
-
-const REGION_ALIAS_GROUPS: &[&[&str]] = &[
-    &["中国", "china", "cn"],
-    &["香港", "hong kong", "hongkong", "hk"],
-    &["台湾", "taiwan", "tw"],
-    &["澳门", "macao", "macau", "mo"],
-    &["美国", "united states", "usa", "us"],
-    &["日本", "japan", "jp"],
-    &["新加坡", "singapore", "sg"],
-    &["韩国", "south korea", "korea", "kr"],
-    &["德国", "germany", "de"],
-    &["英国", "united kingdom", "uk", "gb"],
-    &["法国", "france", "fr"],
-    &["荷兰", "netherlands", "nl"],
-    &["加拿大", "canada", "ca"],
-    &["澳大利亚", "australia", "au"],
-    &["北京", "beijing"],
-    &["上海", "shanghai"],
-    &["天津", "tianjin"],
-    &["重庆", "chongqing"],
-    &["广东", "guangdong"],
-    &["浙江", "zhejiang"],
-    &["江苏", "jiangsu"],
-    &["福建", "fujian"],
-    &["山东", "shandong"],
-    &["四川", "sichuan"],
-    &["湖北", "hubei"],
-    &["湖南", "hunan"],
-    &["河南", "henan"],
-    &["河北", "hebei"],
-    &["辽宁", "liaoning"],
-    &["陕西", "shaanxi"],
-    &["安徽", "anhui"],
-    &["江西", "jiangxi"],
-    &["广西", "guangxi"],
-    &["云南", "yunnan"],
-    &["贵州", "guizhou"],
-    &["山西", "shanxi"],
-    &["黑龙江", "heilongjiang"],
-    &["吉林", "jilin"],
-    &["海南", "hainan"],
-    &["甘肃", "gansu"],
-    &["青海", "qinghai"],
-    &["宁夏", "ningxia"],
-    &["新疆", "xinjiang"],
-    &["西藏", "tibet", "xizang"],
-    &["内蒙古", "inner mongolia", "neimenggu"],
-    &["深圳", "shenzhen"],
-    &["广州", "guangzhou"],
-    &["杭州", "hangzhou"],
-    &["成都", "chengdu"],
-    &["武汉", "wuhan"],
-    &["南京", "nanjing"],
-    &["苏州", "suzhou"],
-    &["西安", "xi'an", "xian"],
-    &["长沙", "changsha"],
-    &["郑州", "zhengzhou"],
-    &["青岛", "qingdao"],
-    &["厦门", "xiamen"],
-    &["宁波", "ningbo"],
-    &["无锡", "wuxi"],
-    &["佛山", "foshan"],
-    &["东莞", "dongguan"],
-    &["合肥", "hefei"],
-    &["福州", "fuzhou"],
-    &["济南", "jinan"],
-    &["大连", "dalian"],
-    &["沈阳", "shenyang"],
-    &["哈尔滨", "harbin"],
-    &["长春", "changchun"],
-    &["昆明", "kunming"],
-    &["贵阳", "guiyang"],
-    &["南宁", "nanning"],
-    &["南昌", "nanchang"],
-    &["太原", "taiyuan"],
-    &["石家庄", "shijiazhuang"],
-    &["兰州", "lanzhou"],
-    &["海口", "haikou"],
-    &["三亚", "sanya"],
-    &["珠海", "zhuhai"],
-    &["常州", "changzhou"],
-    &["温州", "wenzhou"],
-    &["泉州", "quanzhou"],
-    &["南通", "nantong"],
-    &["徐州", "xuzhou"],
-    &["烟台", "yantai"],
-    &["惠州", "huizhou"],
-    &["中山", "zhongshan"],
-    &["嘉兴", "jiaxing"],
-    &["金华", "jinhua"],
-    &["绍兴", "shaoxing"],
-    &["台州", "taizhou"],
-    &["扬州", "yangzhou"],
-    &["乌鲁木齐", "urumqi"],
-    &["呼和浩特", "hohhot"],
-    &["东京", "tokyo"],
-    &["大阪", "osaka"],
-    &["首尔", "seoul"],
-    &["洛杉矶", "los angeles"],
-    &["旧金山", "san francisco"],
-    &["圣何塞", "san jose"],
-    &["西雅图", "seattle"],
-    &["纽约", "new york"],
-    &["法兰克福", "frankfurt"],
-    &["伦敦", "london"],
-    &["台北", "taipei"],
 ];
 
 #[cfg(test)]
@@ -2218,14 +2007,16 @@ mod tests {
         let v3_sz = parse_ip2region_record("113.87.1.1", "中国|广东省|深圳市|电信|CN").unwrap();
         assert_eq!(v3_sz.region.as_deref(), Some("Guangdong"));
         assert_eq!(v3_sz.city.as_deref(), Some("Shenzhen"));
+        assert_eq!(v3_sz.adcode.as_deref(), Some("440300"));
         assert_eq!(v3_sz.org.as_deref(), Some("China Telecom"));
         assert_eq!(v3_sz.country_code.as_deref(), Some("CN"));
-        assert!(geo.matches_region("上海"));
-        assert!(geo.matches_region("上海市"));
-        assert!(geo.matches_region("Shanghai"));
+        assert_eq!(geo.adcode.as_deref(), Some("310000"));
+        assert!(geo.matches_region("310000"));
         assert!(geo.matches_region("CN"));
-        assert!(!geo.matches_region("Beijing"));
+        assert!(!geo.matches_region("110000"));
         assert!(!geo.matches_region("US"));
+        assert!(!geo.matches_region("上海"));
+        assert!(!geo.matches_region("Shanghai"));
     }
 
     #[test]
@@ -2247,9 +2038,47 @@ mod tests {
 
         let region_only = CompiledSourceIpWhitelist::compile(SourceIpWhitelistConfig {
             cidrs: vec![],
-            regions: vec!["上海".to_string()],
+            regions: vec!["310000".to_string()],
         })
         .unwrap();
+
+        // Free-text Chinese/English region names are rejected.
+        assert!(
+            SourceIpWhitelistConfig {
+                cidrs: vec![],
+                regions: vec!["上海".to_string()],
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SourceIpWhitelistConfig {
+                cidrs: vec![],
+                regions: vec!["Shanghai".to_string()],
+            }
+            .validate()
+            .is_err()
+        );
+        // Invalid adcode prefix is rejected.
+        assert!(
+            SourceIpWhitelistConfig {
+                cidrs: vec![],
+                regions: vec!["990000".to_string()],
+            }
+            .validate()
+            .is_err()
+        );
+        // Lowercase ISO country code is normalized to uppercase.
+        assert_eq!(
+            SourceIpWhitelistConfig {
+                cidrs: vec![],
+                regions: vec!["jp".to_string()],
+            }
+            .validate()
+            .unwrap()
+            .regions,
+            vec!["JP".to_string()]
+        );
 
         // When ip_geo is disabled (default), region restriction is NOT active.
         assert!(
@@ -2326,13 +2155,14 @@ mod tests {
         assert_eq!(info.country_code.as_deref(), Some("CN"));
         assert_eq!(info.region.as_deref(), Some("Beijing"));
         assert_eq!(info.city.as_deref(), Some("Beijing"));
+        assert_eq!(info.adcode.as_deref(), Some("110101"));
         assert_eq!(info.provider, "tencent-lbs");
-        assert!(info.matches_region("北京"));
-        assert!(info.matches_region("Beijing"));
-        assert!(info.matches_region("  BEI  JING "));
-        assert!(info.matches_region("北 京 市"));
-        assert!(info.matches_region("东城区"));
-        assert!(!info.matches_region("上海"));
+        assert!(info.matches_region("110000"));
+        assert!(info.matches_region("110100"));
+        assert!(info.matches_region("110101"));
+        assert!(info.matches_region("CN"));
+        assert!(!info.matches_region("310000"));
+        assert!(!info.matches_region("北京"));
 
         let xian = IpGeoInfo {
             ip: "1.2.3.4".to_string(),
@@ -2340,15 +2170,15 @@ mod tests {
             country_code: Some("CN".to_string()),
             region: Some("Shaanxi".to_string()),
             city: Some("Xi'an".to_string()),
+            adcode: Some("610100".to_string()),
             org: None,
             timezone: None,
             raw_location: Some("中国 陕西省 西安市".to_string()),
             provider: "ip2region".to_string(),
         };
-        assert!(xian.matches_region("XIAN"));
-        assert!(xian.matches_region("Xi an"));
-        assert!(xian.matches_region("Xi'an"));
-        assert!(xian.matches_region("西 安 市"));
+        assert!(xian.matches_region("610000"));
+        assert!(xian.matches_region("610100"));
+        assert!(!xian.matches_region("140000"));
 
         let err_body = r#"{"status": 120, "message": "此key每秒请求量已达到上限"}"#;
         assert!(parse_tencent_lbs_json("111.206.145.41", err_body).is_err());
@@ -2382,7 +2212,7 @@ mod tests {
 
         let whitelist = CompiledSourceIpWhitelist::compile(SourceIpWhitelistConfig {
             cidrs: vec![],
-            regions: vec!["上海".to_string()],
+            regions: vec!["310000".to_string()],
         })
         .unwrap();
 
@@ -2395,6 +2225,7 @@ mod tests {
                 country_code: Some("CN".to_string()),
                 region: Some("Shanghai".to_string()),
                 city: Some("Shanghai".to_string()),
+                adcode: Some("310115".to_string()),
                 org: None,
                 timezone: None,
                 raw_location: Some("中国 上海市 上海市 浦东新区".to_string()),
@@ -2419,6 +2250,7 @@ mod tests {
                 country_code: Some("CN".to_string()),
                 region: Some("Beijing".to_string()),
                 city: Some("Beijing".to_string()),
+                adcode: Some("110000".to_string()),
                 org: None,
                 timezone: None,
                 raw_location: Some("中国 北京市 北京市".to_string()),
@@ -2479,6 +2311,174 @@ mod tests {
         assert!(disabled_again.last_error.is_none());
     }
 
+    #[test]
+    fn province_rule_matches_any_city_and_multi_region_whitelist_allows_any_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let xdb_path = dir.path().join("province-test.xdb");
+        std::fs::write(
+            &xdb_path,
+            build_synthetic_xdb_v4(&[
+                (
+                    Ipv4Addr::new(113, 87, 0, 0),
+                    Ipv4Addr::new(113, 87, 255, 255),
+                    "中国|广东省|深圳市|电信|CN",
+                ),
+                (
+                    Ipv4Addr::new(113, 88, 0, 0),
+                    Ipv4Addr::new(113, 88, 255, 255),
+                    "中国|广东省|湛江市|电信|CN",
+                ),
+                (
+                    Ipv4Addr::new(115, 236, 0, 0),
+                    Ipv4Addr::new(115, 236, 255, 255),
+                    "中国|浙江省|杭州市|电信|CN",
+                ),
+                (
+                    Ipv4Addr::new(202, 106, 0, 0),
+                    Ipv4Addr::new(202, 106, 255, 255),
+                    "中国|北京市|北京市|联通|CN",
+                ),
+            ]),
+        )
+        .unwrap();
+
+        let service = IpGeoService::new();
+        service
+            .apply_config(IpGeoConfig {
+                enabled: true,
+                ip2region_path: xdb_path.to_string_lossy().into_owned(),
+                ip2region_url: String::new(),
+                update_interval_hours: 0,
+                geolite2_path: String::new(),
+                tencent_lbs_key: String::new(),
+            })
+            .unwrap();
+
+        // Selecting multiple province adcodes (440000 Guangdong, 330000 Zhejiang) allows any city in either province.
+        let whitelist = CompiledSourceIpWhitelist::compile(SourceIpWhitelistConfig {
+            cidrs: vec![],
+            regions: vec!["440000".to_string(), "330000".to_string()],
+        })
+        .unwrap();
+
+        // Shenzhen (in Guangdong) -> allowed
+        assert!(
+            whitelist
+                .evaluate("113.87.1.1".parse().unwrap(), &service)
+                .is_ok()
+        );
+        // Zhanjiang (another city in Guangdong, not even in city alias list) -> allowed
+        assert!(
+            whitelist
+                .evaluate("113.88.1.1".parse().unwrap(), &service)
+                .is_ok()
+        );
+        // Hangzhou (in Zhejiang) -> allowed
+        assert!(
+            whitelist
+                .evaluate("115.236.1.1".parse().unwrap(), &service)
+                .is_ok()
+        );
+        // Beijing (not in selected provinces) -> rejected
+        assert!(
+            whitelist
+                .evaluate("202.106.0.1".parse().unwrap(), &service)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn adcode_rules_match_province_prefixes_and_disambiguate_homonym_cities() {
+        let dir = tempfile::tempdir().unwrap();
+        let xdb_path = dir.path().join("adcode-test.xdb");
+        std::fs::write(
+            &xdb_path,
+            build_synthetic_xdb_v4(&[
+                (
+                    Ipv4Addr::new(113, 87, 0, 0),
+                    Ipv4Addr::new(113, 87, 255, 255),
+                    "中国|广东省|湛江市|电信|CN",
+                ),
+                (
+                    Ipv4Addr::new(115, 236, 0, 0),
+                    Ipv4Addr::new(115, 236, 255, 255),
+                    "中国|浙江省|台州市|电信|CN",
+                ),
+                (
+                    Ipv4Addr::new(115, 237, 0, 0),
+                    Ipv4Addr::new(115, 237, 255, 255),
+                    "中国|江苏省|泰州市|电信|CN",
+                ),
+                (
+                    Ipv4Addr::new(115, 238, 0, 0),
+                    Ipv4Addr::new(115, 238, 255, 255),
+                    "中国|青海省|海南藏族自治州|电信|CN",
+                ),
+                (
+                    Ipv4Addr::new(115, 239, 0, 0),
+                    Ipv4Addr::new(115, 239, 255, 255),
+                    "中国|海南省|海口市|电信|CN",
+                ),
+            ]),
+        )
+        .unwrap();
+
+        let service = IpGeoService::new();
+        service
+            .apply_config(IpGeoConfig {
+                enabled: true,
+                ip2region_path: xdb_path.to_string_lossy().into_owned(),
+                ip2region_url: String::new(),
+                update_interval_hours: 0,
+                geolite2_path: String::new(),
+                tencent_lbs_key: String::new(),
+            })
+            .unwrap();
+
+        assert_eq!(
+            service.lookup("113.87.1.1".parse().unwrap()).and_then(|g| g.adcode).as_deref(),
+            Some("440800")
+        );
+        assert_eq!(
+            service.lookup("115.236.1.1".parse().unwrap()).and_then(|g| g.adcode).as_deref(),
+            Some("331000")
+        );
+        assert_eq!(
+            service.lookup("115.237.1.1".parse().unwrap()).and_then(|g| g.adcode).as_deref(),
+            Some("321200")
+        );
+        assert_eq!(
+            service.lookup("115.238.1.1".parse().unwrap()).and_then(|g| g.adcode).as_deref(),
+            Some("632500")
+        );
+        assert_eq!(
+            service.lookup("115.239.1.1".parse().unwrap()).and_then(|g| g.adcode).as_deref(),
+            Some("460100")
+        );
+
+        // Mixed multi-select: Guangdong whole province (440000) + Zhejiang Taizhou city (331000) + Hainan whole province (460000).
+        let whitelist = CompiledSourceIpWhitelist::compile(SourceIpWhitelistConfig {
+            cidrs: vec![],
+            regions: vec![
+                "440000".to_string(),
+                "331000".to_string(),
+                "460000".to_string(),
+            ],
+        })
+        .unwrap();
+
+        // Zhanjiang (440800) matches Guangdong province (440000)
+        assert!(whitelist.evaluate("113.87.1.1".parse().unwrap(), &service).is_ok());
+        // Taizhou, Zhejiang (331000) matches 331000
+        assert!(whitelist.evaluate("115.236.1.1".parse().unwrap(), &service).is_ok());
+        // Taizhou, Jiangsu (321200) must NOT match Zhejiang Taizhou (331000)
+        assert!(whitelist.evaluate("115.237.1.1".parse().unwrap(), &service).is_err());
+        // Hainan Tibetan Autonomous Prefecture in Qinghai (632500) must NOT match Hainan province (460000)
+        assert!(whitelist.evaluate("115.238.1.1".parse().unwrap(), &service).is_err());
+        // Haikou in Hainan province (460100) matches Hainan province (460000)
+        assert!(whitelist.evaluate("115.239.1.1".parse().unwrap(), &service).is_ok());
+    }
+
     #[tokio::test]
     #[ignore = "live network smoke test; run with TEST_TENCENT_LBS_KEY=... cargo test -- --ignored --nocapture"]
     async fn live_smoke_test_ip2region_and_tencent_lbs() {
@@ -2510,23 +2510,22 @@ mod tests {
         assert_eq!(xdb_geo.region.as_deref(), Some("Shanghai"));
         assert_eq!(xdb_geo.city.as_deref(), Some("Shanghai"));
         assert_eq!(xdb_geo.org.as_deref(), Some("China Telecom"));
-        assert!(xdb_geo.matches_region("上海"));
-        assert!(xdb_geo.matches_region("Shanghai"));
+        assert!(xdb_geo.matches_region("310000"));
+        assert!(xdb_geo.matches_region("CN"));
 
         let xdb_sz = service
             .lookup("113.87.1.1".parse().unwrap())
             .expect("ip2region lookup for 113.87.1.1");
         println!("ip2region 113.87.1.1 => {:?}", xdb_sz);
-        assert!(xdb_sz.matches_region("广东"));
-        assert!(xdb_sz.matches_region("Guangdong"));
+        assert!(xdb_sz.matches_region("440000"));
+        assert!(xdb_sz.matches_region("440300"));
 
         if !key.is_empty() {
             match fetch_tencent_lbs_ip("114.80.1.1".parse().unwrap(), &key).await {
                 Ok(tencent_sh) => {
                     println!("tencent-lbs 114.80.1.1 => {:?}", tencent_sh);
                     assert_eq!(tencent_sh.provider, "tencent-lbs");
-                    assert!(tencent_sh.matches_region("上海"));
-                    assert!(tencent_sh.matches_region("Shanghai"));
+                    assert!(tencent_sh.matches_region("310000"));
                 }
                 Err(err) => {
                     println!("tencent-lbs live response error: {err:#}");

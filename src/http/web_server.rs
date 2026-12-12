@@ -319,6 +319,10 @@ async fn trigger_ip_geo_update(State(state): State<AppState>) -> Response {
     }
 }
 
+async fn get_ip_geo_regions() -> ApiResponse<crate::utils::china_divisions::RegionCatalogResponse> {
+    ApiResponse::ok(crate::utils::china_divisions::build_region_catalog())
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 struct Ikev2ServiceInfo {
     configured: bool,
@@ -2886,6 +2890,7 @@ fn build_app(app_state: AppState) -> Router {
             get(get_ip_geo_settings).put(update_ip_geo_settings),
         )
         .route("/settings/ip-geo/update", post(trigger_ip_geo_update))
+        .route("/settings/ip-geo/regions", get(get_ip_geo_regions))
         .route(
             "/settings/ikev2",
             get(get_ikev2_settings).put(update_ikev2_settings),
@@ -3660,7 +3665,7 @@ persistent_keepalive = 25
                     .header(header::AUTHORIZATION, &authorization)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"cidrs":["203.0.113.10","198.51.100.0/24"],"regions":["上海"]}"#,
+                        r#"{"cidrs":["203.0.113.10","198.51.100.0/24"],"regions":["310000"]}"#,
                     ))
                     .unwrap(),
             )
@@ -3671,7 +3676,7 @@ persistent_keepalive = 25
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains("203.0.113.10/32"));
         assert!(text.contains("198.51.100.0/24"));
-        assert!(text.contains("上海"));
+        assert!(text.contains("310000"));
 
         // Enable ip_geo via HTTP API (without external download URL / Tencent key in test).
         let geo_put = app
@@ -3697,7 +3702,7 @@ persistent_keepalive = 25
             reloaded.source_ip_whitelist.cidrs,
             vec!["203.0.113.10/32", "198.51.100.0/24"]
         );
-        assert_eq!(reloaded.source_ip_whitelist.regions, vec!["上海"]);
+        assert_eq!(reloaded.source_ip_whitelist.regions, vec!["310000"]);
         assert!(reloaded.ip_geo.enabled);
         assert_eq!(reloaded.ip_geo.tencent_lbs_key, "");
 
@@ -3722,6 +3727,7 @@ persistent_keepalive = 25
                 country_code: Some("CN".to_string()),
                 region: Some("Shanghai".to_string()),
                 city: Some("Shanghai".to_string()),
+                adcode: Some("310000".to_string()),
                 org: Some("China Telecom".to_string()),
                 timezone: None,
                 raw_location: Some("中国 上海市 上海市".to_string()),
@@ -3736,6 +3742,7 @@ persistent_keepalive = 25
                 country_code: Some("CN".to_string()),
                 region: Some("Beijing".to_string()),
                 city: Some("Beijing".to_string()),
+                adcode: Some("110000".to_string()),
                 org: Some("China Unicom".to_string()),
                 timezone: None,
                 raw_location: Some("中国 北京市 北京市".to_string()),
@@ -3754,5 +3761,24 @@ persistent_keepalive = 25
                 .await
                 .is_err()
         );
+
+        let regions_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/settings/ip-geo/regions")
+                    .header(header::AUTHORIZATION, &authorization)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(regions_resp.status(), StatusCode::OK);
+        let regions_body = to_bytes(regions_resp.into_body(), usize::MAX).await.unwrap();
+        let regions_text = String::from_utf8(regions_body.to_vec()).unwrap();
+        assert!(regions_text.contains("\"440000\""));
+        assert!(regions_text.contains("\"331000\""));
+        assert!(regions_text.contains("\"321200\""));
     }
 }

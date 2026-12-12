@@ -1,4 +1,5 @@
 pub mod cert;
+pub mod china_divisions;
 pub mod config;
 pub mod diagnostics;
 pub mod ikev2_cert;

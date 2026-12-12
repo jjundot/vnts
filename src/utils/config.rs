@@ -720,9 +720,10 @@ white_list = []
 # 通配符规则，* 可位于任意位置，例如 "office-*" 或 "*-vpn"；两份列表均为空时允许所有网络
 white_list_patterns = []
 # 客户端源 IP 白名单（可选；cidrs 和 regions 均为空时允许全部来源 IP，仅限制隧道接入不影响 Web 管理端）
+# regions 仅使用 6 位中国国标行政区划码（如 "310000" 上海、"440000" 广东全省、"330100" 杭州）或 2 位 ISO 国家码（如 "CN"、"US"、"JP"）
 # [source_ip_whitelist]
 # cidrs = ["1.2.3.4/32", "114.80.0.0/16"]
-# regions = ["Shanghai", "上海"]
+# regions = ["310000", "440000", "330100"]
 # 离线归属地查询与地区限制（默认不启用；启用后支持 ip2region 首次下载与自动更新，可选挂载 GeoLite2-City.mmdb）
 # [ip_geo]
 # enabled = false

@@ -10,6 +10,7 @@ import type {
   SourceIpWhitelistSettings,
   IpGeoConfig,
   IpGeoSettingsResponse,
+  RegionCatalogResponse,
   PeerServersResponse,
   PortMapping,
   PortMappingConfig,
@@ -129,6 +130,7 @@ export const settingsApi = {
     request<IpGeoSettingsResponse>('/settings/ip-geo/update', {
       method: 'POST',
     }),
+  getIpGeoRegions: () => request<RegionCatalogResponse>('/settings/ip-geo/regions'),
   getIkev2: () => request<Ikev2ServiceInfo>('/settings/ikev2'),
   updateIkev2: (payload: UpdateIkev2ServicePayload) =>
     request<Ikev2ServiceInfo>('/settings/ikev2', {

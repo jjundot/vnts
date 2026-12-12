@@ -40,6 +40,7 @@ export interface IpGeoInfo {
   country_code?: string | null
   region?: string | null
   city?: string | null
+  adcode?: string | null
   org?: string | null
   timezone?: string | null
   raw_location?: string | null
@@ -247,6 +248,36 @@ export interface IpGeoStatus {
 export interface IpGeoSettingsResponse {
   config: IpGeoConfig
   status: IpGeoStatus
+}
+
+export interface RegionCatalogCity {
+  adcode: string
+  name: string
+  short_name: string
+  en: string
+}
+
+export interface RegionCatalogProvince {
+  adcode: string
+  iso: string
+  name: string
+  short_name: string
+  en: string
+  is_municipality: boolean
+  cities: RegionCatalogCity[]
+}
+
+export interface RegionCatalogGlobal {
+  value: string
+  name: string
+  en: string
+  code: string
+  parent: string | null
+}
+
+export interface RegionCatalogResponse {
+  provinces: RegionCatalogProvince[]
+  countries: RegionCatalogGlobal[]
 }
 
 export interface ClientAccessSettings {

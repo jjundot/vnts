@@ -17,10 +17,12 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { ApiError } from '@/api/client'
 import { settingsApi } from '@/api/modules'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
+import RegionMultiSelect from '@/components/RegionMultiSelect.vue'
 import { useToast } from '@/composables/useToast'
 import type { SettingsSectionState } from '@/composables/useSettingsNavigation'
-import type { IpGeoConfig, IpGeoStatus, SourceIpWhitelistSettings } from '@/types'
+import type { IpGeoConfig, IpGeoStatus, RegionCatalogResponse, SourceIpWhitelistSettings } from '@/types'
 import { formatBytes } from '@/utils/format'
+import { describeRegionRule, emptyRegionCatalog } from '@/utils/regions'
 
 const emit = defineEmits<{
   state: [value: SettingsSectionState]
@@ -34,8 +36,8 @@ const loadError = ref('')
 const confirmClearOpen = ref(false)
 
 const ruleModes = [
+  { value: 'regions', label: '地区 / 省市' },
   { value: 'cidrs', label: 'IP / 网段 (CIDR)' },
-  { value: 'regions', label: '地区 / 城市' },
 ] as const
 type RuleMode = keyof SourceIpWhitelistSettings
 
@@ -64,7 +66,9 @@ const geoStatus = ref<IpGeoStatus>({
 })
 
 const input = ref('')
-const ruleMode = ref<RuleMode>('cidrs')
+const ruleMode = ref<RuleMode>('regions')
+const regionPickerRef = ref<InstanceType<typeof RegionMultiSelect> | null>(null)
+const regionCatalog = ref<RegionCatalogResponse>(emptyRegionCatalog())
 
 const ruleCount = computed(() => rules.value.cidrs.length + rules.value.regions.length)
 
@@ -121,13 +125,15 @@ async function loadSettings() {
   loading.value = true
   loadError.value = ''
   try {
-    const [whitelist, geoResp] = await Promise.all([
+    const [whitelist, geoResp, catalog] = await Promise.all([
       settingsApi.getSourceIpWhitelist(),
       settingsApi.getIpGeo(),
+      settingsApi.getIpGeoRegions(),
     ])
     savedRules.value = whitelist
     savedGeo.value = geoResp.config
     geoStatus.value = geoResp.status
+    regionCatalog.value = catalog
     resetChanges()
   } catch (error) {
     loadError.value = error instanceof ApiError ? error.message : '无法读取源 IP 与归属地配置'
@@ -185,10 +191,14 @@ function resetChanges() {
   }
   geoConfig.value = { ...savedGeo.value }
   input.value = ''
+  regionPickerRef.value?.resetQuery()
 }
 
 function requestSave() {
-  if (saving.value || !commitInput() || !hasChanges.value) return
+  const pendingOk = ruleMode.value === 'regions'
+    ? (regionPickerRef.value?.commitPendingInput() ?? true)
+    : commitInput()
+  if (saving.value || !pendingOk || !hasChanges.value) return
   if (hasWhitelistChanges.value && ruleCount.value === 0 && (savedRules.value.cidrs.length + savedRules.value.regions.length > 0)) {
     confirmClearOpen.value = true
     return
@@ -433,7 +443,10 @@ onMounted(loadSettings)
         <div class="mt-5 border-t border-slate-100 pt-5 dark:border-slate-700">
           <label for="source-ip-rule-mode" class="sr-only">规则类型</label>
           <label for="source-ip-rule-input" class="sr-only">白名单规则</label>
-          <div class="grid grid-cols-[minmax(0,1fr)_auto] gap-2 sm:grid-cols-[auto_minmax(0,1fr)_auto]">
+          <div
+            v-if="ruleMode === 'cidrs'"
+            class="grid grid-cols-[minmax(0,1fr)_auto] gap-2 sm:grid-cols-[auto_minmax(0,1fr)_auto]"
+          >
             <select id="source-ip-rule-mode" v-model="ruleMode" class="field col-span-2 w-full sm:col-span-1 sm:w-auto">
               <option v-for="mode in ruleModes" :key="mode.value" :value="mode.value">{{ mode.label }}</option>
             </select>
@@ -442,7 +455,7 @@ onMounted(loadSettings)
               v-model="input"
               type="text"
               class="field w-full min-w-0"
-              :placeholder="ruleMode === 'cidrs' ? '例如 1.2.3.4/32 或 114.80.0.0/16' : '例如 上海、Shanghai、Guangdong、CN'"
+              placeholder="例如 1.2.3.4/32 或 114.80.0.0/16"
               @keydown="handleKeydown"
               @paste="handlePaste"
             />
@@ -450,10 +463,21 @@ onMounted(loadSettings)
               <Plus :size="16" />添加
             </button>
           </div>
+          <div v-else class="grid grid-cols-1 gap-2 sm:grid-cols-[auto_minmax(0,1fr)]">
+            <select id="source-ip-rule-mode" v-model="ruleMode" class="field w-full sm:w-auto">
+              <option v-for="mode in ruleModes" :key="mode.value" :value="mode.value">{{ mode.label }}</option>
+            </select>
+            <RegionMultiSelect
+              ref="regionPickerRef"
+              v-model="rules.regions"
+              :catalog="regionCatalog"
+              @error="toast.error($event)"
+            />
+          </div>
           <details class="help-details mt-2">
-            <summary>格式与批量添加说明</summary>
-            <p>CIDR 支持单个 IP（自动按 /32 或 /128 规范化）以及 IPv4 / IPv6 网段。支持以逗号或换行批量粘贴。</p>
-            <p>地区规则支持中文或英文市/省/国家名（如 深圳 / Shenzhen / 北京 / Beijing / Tokyo），无需区分大小写。</p>
+            <summary>格式与多选说明</summary>
+            <p>仅按编码精确匹配，不支持模糊文本：中国省/市使用国标 6 位行政区划码（GB/T 2260 adcode），支持多选并自由混选——只选省（如 440000 广东省）匹配该省内任意城市，选市（如 331000 浙江台州 vs 321200 江苏泰州）按市级编码精确匹配；海外地区使用 2 位 ISO 3166-1 国家码（如 US、JP、SG）。</p>
+            <p>CIDR 支持单个 IP（自动按 /32 或 /128 规范化）以及 IPv4 / IPv6 网段，支持以逗号或换行批量粘贴。</p>
           </details>
         </div>
 
@@ -476,9 +500,10 @@ onMounted(loadSettings)
               </button>
             </span>
             <span v-for="region in rules.regions" :key="`region-${region}`" class="region-chip">
-              <span class="text-xs opacity-80">地区</span>
-              {{ region }}
-              <button type="button" class="rounded p-0.5 transition hover:bg-emerald-100 hover:text-emerald-900 dark:hover:bg-emerald-500/20 dark:hover:text-emerald-100" :aria-label="`移除地区 ${region}`" @click="removeRule(region, 'regions')">
+              <span class="text-xs opacity-80">{{ describeRegionRule(region, regionCatalog).tag }}</span>
+              {{ describeRegionRule(region, regionCatalog).display }}
+              <span v-if="describeRegionRule(region, regionCatalog).code" class="font-mono text-[11px] opacity-70">{{ describeRegionRule(region, regionCatalog).code }}</span>
+              <button type="button" class="rounded p-0.5 transition hover:bg-emerald-100 hover:text-emerald-900 dark:hover:bg-emerald-500/20 dark:hover:text-emerald-100" :aria-label="`移除地区 ${describeRegionRule(region, regionCatalog).display}`" @click="removeRule(region, 'regions')">
                 <X :size="13" />
               </button>
             </span>

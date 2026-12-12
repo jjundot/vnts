@@ -326,7 +326,7 @@ function showIpGeoToast(group: DeviceGroup) {
   const lines: string[] = []
   const location = formatGeoLocation(group)
   if (location) {
-    lines.push(`Location: ${location}`)
+    lines.push(geo?.adcode ? `Location: ${location} (${geo.adcode})` : `Location: ${location}`)
   } else {
     lines.push('Location: Pending / Unavailable')
   }
