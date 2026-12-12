@@ -1604,12 +1604,12 @@ fn shared_tls_connector() -> anyhow::Result<TlsConnector> {
     static CONNECTOR: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
     let result = CONNECTOR.get_or_init(|| {
         let mut root_store = RootCertStore::empty();
+        // Always include bundled Mozilla root CAs so minimal Docker images (scratch/alpine
+        // without ca-certificates) and embedded/musl builds can verify HTTPS endpoints.
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let native = rustls_native_certs::load_native_certs();
         for cert in native.certs {
             let _ = root_store.add(cert);
-        }
-        if root_store.is_empty() {
-            return Err("no native root certificates found".to_string());
         }
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = ClientConfig::builder_with_provider(provider)
@@ -2490,6 +2490,12 @@ mod tests {
         assert!(whitelist.evaluate("115.238.1.1".parse().unwrap(), &service).is_err());
         // Haikou in Hainan province (460100) matches Hainan province (460000)
         assert!(whitelist.evaluate("115.239.1.1".parse().unwrap(), &service).is_ok());
+    }
+
+    #[test]
+    fn shared_tls_connector_includes_bundled_webpki_roots() {
+        assert!(!webpki_roots::TLS_SERVER_ROOTS.is_empty());
+        assert!(shared_tls_connector().is_ok());
     }
 
     #[tokio::test]
