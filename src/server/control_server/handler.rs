@@ -345,48 +345,68 @@ impl ControlHandler {
                     return Ok(());
                 }
                 let data_version = u64::from_be_bytes(packet.payload()[8..].try_into()?);
-                if (session.allow_ikev2
-                    || session.allow_wireguard
-                    || session.network_state.group_type()
-                        == crate::server::control_server::db::GroupType::RemoteDesktop)
-                    && let Some(peer_manager) = self.control_service.get_peer_manager()
+                if let Some(peer_manager) = self.control_service.get_peer_manager()
+                    && (session.allow_ikev2
+                        || session.allow_wireguard
+                        || session.network_state.group_type()
+                            == crate::server::control_server::db::GroupType::RemoteDesktop
+                        || !peer_manager.get_peer_servers().is_empty())
                 {
                     let mut list = session.network_state.full_client_simple_list(
                         session.ip,
                         session.allow_ikev2,
                         session.allow_wireguard,
                     );
-                    let mut seen = list
-                        .list
-                        .iter()
-                        .map(|client| client.ip)
-                        .collect::<std::collections::HashSet<_>>();
                     for (ip, _, _, _, client_type) in
                         peer_manager.get_remote_devices(&session.network_code)
                     {
-                        if ((client_type == crate::server::control_server::db::ClientType::Ikev2
-                            && session.allow_ikev2)
-                            || (client_type
-                                == crate::server::control_server::db::ClientType::Wireguard
-                                && session.allow_wireguard)
-                            || (client_type
-                                == crate::server::control_server::db::ClientType::RemoteDesktop
-                                && session.network_state.group_type()
-                                    == crate::server::control_server::db::GroupType::RemoteDesktop))
-                            && seen.insert(ip)
+                        if ip == session.ip {
+                            continue;
+                        }
+                        let allowed = match client_type {
+                            crate::server::control_server::db::ClientType::Vnt => {
+                                session.network_state.group_type()
+                                    != crate::server::control_server::db::GroupType::RemoteDesktop
+                            }
+                            crate::server::control_server::db::ClientType::Ikev2 => {
+                                session.allow_ikev2
+                            }
+                            crate::server::control_server::db::ClientType::Wireguard => {
+                                session.allow_wireguard
+                            }
+                            crate::server::control_server::db::ClientType::RemoteDesktop => {
+                                session.network_state.group_type()
+                                    == crate::server::control_server::db::GroupType::RemoteDesktop
+                            }
+                        };
+                        if !allowed {
+                            continue;
+                        }
+                        let proto_client_type = match client_type {
+                            crate::server::control_server::db::ClientType::Vnt => {
+                                crate::protocol::control_message::ClientType::Vnt
+                            }
+                            crate::server::control_server::db::ClientType::Wireguard => {
+                                crate::protocol::control_message::ClientType::Wireguard
+                            }
+                            crate::server::control_server::db::ClientType::RemoteDesktop => {
+                                crate::protocol::control_message::ClientType::RemoteDesktop
+                            }
+                            crate::server::control_server::db::ClientType::Ikev2 => {
+                                crate::protocol::control_message::ClientType::Ikev2
+                            }
+                        };
+                        if let Some(existing) =
+                            list.list.iter_mut().find(|client| client.ip == ip)
                         {
+                            existing.online = true;
+                        } else {
                             list.list
                                 .push(crate::protocol::control_message::ClientSimpleInfo {
-                                ip,
-                                online: true,
-                                client_type: match client_type {
-                                    crate::server::control_server::db::ClientType::Wireguard => {
-                                        crate::protocol::control_message::ClientType::Wireguard
-                                    }
-                                    crate::server::control_server::db::ClientType::RemoteDesktop => crate::protocol::control_message::ClientType::RemoteDesktop,
-                                    _ => crate::protocol::control_message::ClientType::Ikev2,
-                                },
-                            });
+                                    ip,
+                                    online: true,
+                                    client_type: proto_client_type,
+                                });
                         }
                     }
                     list.time = i64::from_be_bytes(packet.payload()[..8].try_into()?);
