@@ -90,8 +90,8 @@ where
         let (send, recv) = framed.split();
         return control_service.reverse_proxy.attach(token, send, recv);
     }
-    let (out_sender, mut out_receiver) = tokio::sync::mpsc::channel(1024);
-    let (in_sender, mut in_receiver) = tokio::sync::mpsc::channel(1024);
+    let (out_sender, mut out_receiver) = tokio::sync::mpsc::channel(4096);
+    let (in_sender, mut in_receiver) = tokio::sync::mpsc::channel(4096);
 
     let mut handler = ControlHandler::new(control_service, addr, out_sender.downgrade());
 
@@ -102,8 +102,28 @@ where
         loop {
             tokio::select! {
                 Some(data) = out_receiver.recv() => {
-                    if let Err(e) = framed.send(data).await {
+                    if let Err(e) = framed.feed(data).await {
                         log::warn!("framed send error: {},addr={addr}", e);
+                        break;
+                    }
+                    let mut send_failed = false;
+                    for _ in 1..32 {
+                        match out_receiver.try_recv() {
+                            Ok(next) => {
+                                if let Err(e) = framed.feed(next).await {
+                                    log::warn!("framed send error: {},addr={addr}", e);
+                                    send_failed = true;
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if send_failed {
+                        break;
+                    }
+                    if let Err(e) = framed.flush().await {
+                        log::warn!("framed flush error: {},addr={addr}", e);
                         break;
                     }
                 }

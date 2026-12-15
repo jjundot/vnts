@@ -2,7 +2,7 @@ pub mod connection_id;
 use crate::server::TurnConfig;
 use crate::server::control_server::service::{ControlService, NetworkWhitelist};
 use crate::server::peer_server::PeerServerManager;
-use crate::utils::config::ConfigFile;
+use crate::utils::config::{ConfigFile, PeerTransportMode};
 use clap::Parser;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -67,6 +67,7 @@ async fn main() -> anyhow::Result<()> {
     let peer_conf = PeerConf {
         persistence: conf.persistence,
         server_quic_bind: conf.server_quic_bind,
+        peer_transport: conf.peer_transport,
         peer_servers: conf.peer_servers.clone(),
         server_token: conf.server_token.clone(),
         cert: conf.cert.clone(),
@@ -151,6 +152,7 @@ async fn main() -> anyhow::Result<()> {
 struct PeerConf {
     persistence: bool,
     server_quic_bind: Option<std::net::SocketAddr>,
+    peer_transport: PeerTransportMode,
     peer_servers: Vec<String>,
     server_token: Option<String>,
     cert: Option<PathBuf>,
@@ -164,26 +166,50 @@ async fn init_peer_manager(conf: &PeerConf, control_service: &ControlService) {
         .unwrap_or_else(|| "default_token".to_string());
     let network_state_provider = control_service.get_network_state_provider().clone();
 
-    let peer_manager = Arc::new(PeerServerManager::new(server_token, network_state_provider));
+    let peer_manager = Arc::new(PeerServerManager::new_with_transport(
+        server_token,
+        network_state_provider,
+        conf.peer_transport,
+    ));
     control_service.set_peer_manager(peer_manager.clone());
 
     if let Some(server_quic_bind) = conf.server_quic_bind {
-        let (certs, key) =
-            match crate::utils::cert::get_cert_and_key(conf.cert.clone(), conf.key.clone()) {
-                Ok((certs, key)) => (certs, key),
-                Err(e) => {
-                    log::error!("Failed to load cert/key for peer server: {:?}", e);
-                    panic!("{:?}", e)
+        match conf.peer_transport {
+            PeerTransportMode::Quic => {
+                let (certs, key) = match crate::utils::cert::get_cert_and_key(
+                    conf.cert.clone(),
+                    conf.key.clone(),
+                ) {
+                    Ok((certs, key)) => (certs, key),
+                    Err(e) => {
+                        log::error!("Failed to load cert/key for peer server: {:?}", e);
+                        panic!("{:?}", e)
+                    }
+                };
+                if let Err(e) = peer_manager
+                    .clone()
+                    .start_server(server_quic_bind, certs, key)
+                    .await
+                {
+                    log::error!("Failed to start peer server (quic): {:?}", e);
+                } else {
+                    log::info!("Peer server started on {} (transport=quic)", server_quic_bind);
                 }
-            };
-        if let Err(e) = peer_manager
-            .clone()
-            .start_server(server_quic_bind, certs, key)
-            .await
-        {
-            log::error!("Failed to start peer server: {:?}", e);
-        } else {
-            log::info!("Peer server started on {}", server_quic_bind);
+            }
+            PeerTransportMode::Udp => {
+                if let Err(e) = peer_manager.clone().start_udp_server(server_quic_bind).await {
+                    log::error!("Failed to start peer server (udp): {:?}", e);
+                } else {
+                    log::info!("Peer server started on {} (transport=udp)", server_quic_bind);
+                }
+            }
+            PeerTransportMode::Tcp => {
+                if let Err(e) = peer_manager.clone().start_tcp_server(server_quic_bind).await {
+                    log::error!("Failed to start peer server (tcp): {:?}", e);
+                } else {
+                    log::info!("Peer server started on {} (transport=tcp)", server_quic_bind);
+                }
+            }
         }
     }
 

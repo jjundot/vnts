@@ -3,6 +3,7 @@ use crate::protocol::control_message::NodeSubnetRoutes;
 use crate::protocol::server_message::{Payload, *};
 use crate::server::control_server::db::{self, PeerServerRecord, PeerServerSource};
 use crate::server::network_state_provider::NetworkStateProvider;
+use crate::utils::config::PeerTransportMode;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -13,9 +14,12 @@ use quinn::{ClientConfig, Endpoint, RecvStream, SendStream};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
@@ -24,6 +28,310 @@ const DEFAULT_SERVER_LATENCY_MS: u32 = 10;
 const PING_INTERVAL_SECS: u64 = 30;
 const NETWORK_SYNC_INTERVAL_SECS: u64 = 30;
 const MAX_ROUTES_PER_IP: usize = 5;
+const PEER_KEEP_ALIVE_INTERVAL_SECS: u64 = 10;
+const PEER_MAX_IDLE_TIMEOUT_SECS: u64 = 30;
+// QUIC (RFC 9000) mandates a 1200-byte minimum UDP payload; disabling PMTU discovery
+// prevents ramping up to 1452B and triggering double fragmentation over Hysteria2/tunnels.
+const PEER_INITIAL_MTU: u16 = 1200;
+// Cap QUIC datagram payloads within 1100-1150B; larger packets fall back to the QUIC stream
+// instead of being silently dropped with SendDatagramError::TooLarge.
+const PEER_MAX_DATAGRAM_PAYLOAD: usize = 1150;
+const PEER_DATAGRAM_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+const PEER_STREAM_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
+const PEER_SEND_WINDOW: u64 = 16 * 1024 * 1024;
+const PEER_STREAM_WRITE_BATCH_LIMIT: usize = 32;
+
+// Raw UDP peer transport framing:
+// [0..2]  magic = b"VP"
+// [2]     frame_type (DATA=1, FRAG=2, CONTROL=3)
+// [3]     frag_count (0 for DATA/CONTROL, 2..=64 for FRAG)
+// [4..12] session_id (u64 big-endian)
+// [12..]  protobuf payload, or for FRAG: [msg_id:u32 BE][frag_idx:u8][chunk...]
+const UDP_PEER_MAGIC: [u8; 2] = *b"VP";
+const UDP_FRAME_DATA: u8 = 0x01;
+const UDP_FRAME_FRAG: u8 = 0x02;
+const UDP_FRAME_CONTROL: u8 = 0x03;
+const UDP_HEADER_LEN: usize = 12;
+const UDP_FRAG_META_LEN: usize = 5;
+// Fits MSS=1020 TCP packets (~1140B protobuf + 12B header = 1152B) in one unfragmented
+// datagram inside Hysteria2's outer QUIC datagram budget without triggering Hy2 fragmentation.
+const UDP_PEER_MAX_SINGLE_PAYLOAD: usize = 1180;
+const UDP_PEER_FRAG_CHUNK_SIZE: usize = 1100;
+const UDP_PEER_MAX_FRAGS: usize = 64;
+const UDP_PEER_REASSEMBLY_TTL: Duration = Duration::from_secs(2);
+const UDP_PEER_MAX_PENDING_REASSEMBLIES: usize = 64;
+const UDP_PEER_PING_INTERVAL_SECS: u64 = 10;
+const UDP_PEER_IDLE_TIMEOUT_SECS: u64 = 30;
+const UDP_PEER_AUTH_TIMEOUT_SECS: u64 = 5;
+const TCP_PEER_CHANNEL_CAPACITY: usize = 4096;
+const TCP_PEER_WRITE_BATCH_LIMIT: usize = 64;
+const TCP_PEER_PING_INTERVAL_SECS: u64 = 10;
+const TCP_PEER_IDLE_TIMEOUT_SECS: u64 = 30;
+
+enum PeerDatagramError {
+    TooLarge,
+    Other(anyhow::Error),
+}
+
+#[derive(Clone)]
+struct UdpPeerSender {
+    socket: Arc<UdpSocket>,
+    target: Option<Arc<parking_lot::RwLock<SocketAddr>>>,
+    session_id: u64,
+    next_msg_id: Arc<AtomicU32>,
+}
+
+impl UdpPeerSender {
+    fn new_connected(socket: Arc<UdpSocket>, session_id: u64) -> Self {
+        Self {
+            socket,
+            target: None,
+            session_id,
+            next_msg_id: Arc::new(AtomicU32::new(1)),
+        }
+    }
+
+    fn new_unconnected(socket: Arc<UdpSocket>, remote_addr: SocketAddr, session_id: u64) -> Self {
+        Self {
+            socket,
+            target: Some(Arc::new(parking_lot::RwLock::new(remote_addr))),
+            session_id,
+            next_msg_id: Arc::new(AtomicU32::new(1)),
+        }
+    }
+
+    fn update_target(&self, remote_addr: SocketAddr) {
+        if let Some(target) = &self.target {
+            let mut guard = target.write();
+            if *guard != remote_addr {
+                log::info!(
+                    "UDP peer session {} migrated remote addr {} -> {}",
+                    self.session_id,
+                    *guard,
+                    remote_addr
+                );
+                *guard = remote_addr;
+            }
+        }
+    }
+
+    async fn send_raw(&self, frame: &[u8]) -> Result<()> {
+        if let Some(target) = &self.target {
+            let addr = *target.read();
+            match self.socket.try_send_to(frame, addr) {
+                Ok(_) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.socket.send_to(frame, addr).await?;
+                    Ok(())
+                }
+                Err(e) => Err(e.into()),
+            }
+        } else {
+            match self.socket.try_send(frame) {
+                Ok(_) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.socket.send(frame).await?;
+                    Ok(())
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+
+    async fn send_payload(&self, frame_type: u8, payload: &[u8]) -> Result<()> {
+        if payload.len() <= UDP_PEER_MAX_SINGLE_PAYLOAD {
+            let mut frame = Vec::with_capacity(UDP_HEADER_LEN + payload.len());
+            frame.extend_from_slice(&UDP_PEER_MAGIC);
+            frame.push(frame_type);
+            frame.push(0);
+            frame.extend_from_slice(&self.session_id.to_be_bytes());
+            frame.extend_from_slice(payload);
+            return self.send_raw(&frame).await;
+        }
+
+        let frag_count = payload.len().div_ceil(UDP_PEER_FRAG_CHUNK_SIZE);
+        if frag_count > UDP_PEER_MAX_FRAGS {
+            bail!(
+                "UDP peer payload too large ({} bytes, {} frags > max {})",
+                payload.len(),
+                frag_count,
+                UDP_PEER_MAX_FRAGS
+            );
+        }
+        let msg_id = self.next_msg_id.fetch_add(1, Ordering::Relaxed);
+        let mut frame = Vec::with_capacity(UDP_HEADER_LEN + UDP_FRAG_META_LEN + UDP_PEER_FRAG_CHUNK_SIZE);
+        for (idx, chunk) in payload.chunks(UDP_PEER_FRAG_CHUNK_SIZE).enumerate() {
+            frame.clear();
+            frame.extend_from_slice(&UDP_PEER_MAGIC);
+            frame.push(UDP_FRAME_FRAG);
+            frame.push(frag_count as u8);
+            frame.extend_from_slice(&self.session_id.to_be_bytes());
+            frame.extend_from_slice(&msg_id.to_be_bytes());
+            frame.push(idx as u8);
+            frame.extend_from_slice(chunk);
+            self.send_raw(&frame).await?;
+        }
+        Ok(())
+    }
+}
+
+struct PendingReassembly {
+    created_at: Instant,
+    frag_count: usize,
+    received: usize,
+    parts: Vec<Option<Vec<u8>>>,
+}
+
+#[derive(Default)]
+struct UdpReassembler {
+    pending: HashMap<u32, PendingReassembly>,
+}
+
+impl UdpReassembler {
+    fn push(&mut self, frag_count: u8, body: &[u8]) -> Option<Bytes> {
+        let frag_count = frag_count as usize;
+        if frag_count < 2 || frag_count > UDP_PEER_MAX_FRAGS || body.len() <= UDP_FRAG_META_LEN {
+            return None;
+        }
+        let msg_id = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+        let frag_idx = body[4] as usize;
+        if frag_idx >= frag_count {
+            return None;
+        }
+        let chunk = &body[UDP_FRAG_META_LEN..];
+
+        let now = Instant::now();
+        if self.pending.len() >= UDP_PEER_MAX_PENDING_REASSEMBLIES {
+            self.pending
+                .retain(|_, entry| now.duration_since(entry.created_at) < UDP_PEER_REASSEMBLY_TTL);
+            if self.pending.len() >= UDP_PEER_MAX_PENDING_REASSEMBLIES
+                && let Some(&oldest_id) = self
+                    .pending
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.created_at)
+                    .map(|(id, _)| id)
+            {
+                self.pending.remove(&oldest_id);
+            }
+        }
+
+        let entry = self
+            .pending
+            .entry(msg_id)
+            .or_insert_with(|| PendingReassembly {
+                created_at: now,
+                frag_count,
+                received: 0,
+                parts: vec![None; frag_count],
+            });
+        if entry.frag_count != frag_count {
+            self.pending.remove(&msg_id);
+            return None;
+        }
+        if entry.parts[frag_idx].is_none() {
+            entry.parts[frag_idx] = Some(chunk.to_vec());
+            entry.received += 1;
+        }
+        if entry.received < entry.frag_count {
+            return None;
+        }
+
+        let completed = self.pending.remove(&msg_id)?;
+        let total_len: usize = completed
+            .parts
+            .iter()
+            .filter_map(|p| p.as_ref().map(Vec::len))
+            .sum();
+        let mut out = Vec::with_capacity(total_len);
+        for part in completed.parts.into_iter().flatten() {
+            out.extend_from_slice(&part);
+        }
+        Some(Bytes::from(out))
+    }
+}
+
+struct ParsedUdpFrame<'a> {
+    frame_type: u8,
+    frag_count: u8,
+    session_id: u64,
+    body: &'a [u8],
+}
+
+fn parse_udp_frame(packet: &[u8]) -> Option<ParsedUdpFrame<'_>> {
+    if packet.len() < UDP_HEADER_LEN || packet[0..2] != UDP_PEER_MAGIC {
+        return None;
+    }
+    let frame_type = packet[2];
+    let frag_count = packet[3];
+    let session_id = u64::from_be_bytes([
+        packet[4], packet[5], packet[6], packet[7], packet[8], packet[9], packet[10], packet[11],
+    ]);
+    if session_id == 0 {
+        return None;
+    }
+    Some(ParsedUdpFrame {
+        frame_type,
+        frag_count,
+        session_id,
+        body: &packet[UDP_HEADER_LEN..],
+    })
+}
+
+struct UdpInboundSession {
+    peer_info: Arc<PeerServerInfo>,
+    udp_sender: UdpPeerSender,
+    last_recv: Arc<parking_lot::Mutex<Instant>>,
+    network_codes: Arc<tokio::sync::Mutex<HashSet<String>>>,
+    reassembler: parking_lot::Mutex<UdpReassembler>,
+}
+
+fn build_peer_transport_config() -> Result<Arc<quinn::TransportConfig>> {
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(PEER_KEEP_ALIVE_INTERVAL_SECS)));
+    transport.max_idle_timeout(Some(
+        quinn::IdleTimeout::try_from(Duration::from_secs(PEER_MAX_IDLE_TIMEOUT_SECS))
+            .context("invalid peer max_idle_timeout")?,
+    ));
+    transport.initial_mtu(PEER_INITIAL_MTU);
+    transport.mtu_discovery_config(None);
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    transport.datagram_receive_buffer_size(Some(PEER_DATAGRAM_BUFFER_SIZE));
+    transport.datagram_send_buffer_size(PEER_DATAGRAM_BUFFER_SIZE);
+    transport.stream_receive_window(PEER_STREAM_RECEIVE_WINDOW.into());
+    transport.send_window(PEER_SEND_WINDOW);
+    Ok(Arc::new(transport))
+}
+
+async fn resolve_peer_addr(peer_addr: &str) -> Result<SocketAddr> {
+    if let Ok(addr) = peer_addr.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+
+    let addrs = tokio::net::lookup_host(peer_addr)
+        .await
+        .with_context(|| format!("failed to resolve peer address '{}'", peer_addr))?;
+
+    let mut first_v6 = None;
+    for addr in addrs {
+        if addr.is_ipv4() {
+            return Ok(addr);
+        }
+        if first_v6.is_none() {
+            first_v6 = Some(addr);
+        }
+    }
+
+    first_v6.ok_or_else(|| anyhow::anyhow!("peer address '{}' resolved to no addresses", peer_addr))
+}
+
+fn extract_peer_server_name(peer_addr: &str) -> &str {
+    peer_addr
+        .rsplit_once(':')
+        .map(|(host, _)| host.trim_matches(|c| c == '[' || c == ']'))
+        .filter(|host| !host.is_empty() && host.parse::<std::net::IpAddr>().is_err())
+        .filter(|host| ServerName::try_from(*host).is_ok())
+        .unwrap_or("localhost")
+}
 
 type NetworkRouteMap = DashMap<String, Arc<DashMap<Ipv4Addr, Vec<IpRouteInfo>>>>;
 type OutboundTask = (JoinHandle<()>, tokio::sync::oneshot::Sender<()>);
@@ -38,6 +346,8 @@ struct PeerServerInfoInner {
     latency_ms: u32,
     sender: Option<tokio::sync::mpsc::Sender<Bytes>>,
     connection: Option<quinn::Connection>,
+    udp_sender: Option<UdpPeerSender>,
+    tcp_sender: Option<tokio::sync::mpsc::Sender<Bytes>>,
     connected: bool,
     is_outbound: bool,
 }
@@ -50,6 +360,8 @@ impl PeerServerInfo {
                 latency_ms: DEFAULT_SERVER_LATENCY_MS,
                 sender: None,
                 connection: None,
+                udp_sender: None,
+                tcp_sender: None,
                 connected: false,
                 is_outbound,
             })),
@@ -64,13 +376,43 @@ impl PeerServerInfo {
         let mut inner = self.inner.write();
         inner.sender = Some(sender);
         inner.connection = Some(connection);
+        inner.udp_sender = None;
+        inner.tcp_sender = None;
         inner.connected = true;
+    }
+
+    fn set_connected_udp(&self, udp_sender: UdpPeerSender) {
+        let mut inner = self.inner.write();
+        inner.sender = None;
+        inner.connection = None;
+        inner.udp_sender = Some(udp_sender);
+        inner.tcp_sender = None;
+        inner.connected = true;
+    }
+
+    fn set_connected_tcp(&self, tcp_sender: tokio::sync::mpsc::Sender<Bytes>) {
+        let mut inner = self.inner.write();
+        inner.sender = None;
+        inner.connection = None;
+        inner.udp_sender = None;
+        inner.tcp_sender = Some(tcp_sender);
+        inner.connected = true;
+    }
+
+    fn udp_sender(&self) -> Option<UdpPeerSender> {
+        self.inner.read().udp_sender.clone()
+    }
+
+    fn tcp_sender(&self) -> Option<tokio::sync::mpsc::Sender<Bytes>> {
+        self.inner.read().tcp_sender.clone()
     }
 
     pub fn set_disconnected(&self) {
         let mut inner = self.inner.write();
         inner.sender = None;
         inner.connection = None;
+        inner.udp_sender = None;
+        inner.tcp_sender = None;
         inner.connected = false;
     }
 
@@ -95,12 +437,21 @@ impl PeerServerInfo {
     }
 
     pub async fn send(&self, data: Bytes) -> Result<()> {
-        let sender = {
+        let (sender, udp_sender, tcp_sender) = {
             let guard = self.inner.read();
-            guard.sender.clone()
+            (
+                guard.sender.clone(),
+                guard.udp_sender.clone(),
+                guard.tcp_sender.clone(),
+            )
         };
 
-        if let Some(sender) = sender {
+        if let Some(tcp_sender) = tcp_sender {
+            tcp_sender.send(data).await?;
+            Ok(())
+        } else if let Some(udp_sender) = udp_sender {
+            udp_sender.send_payload(UDP_FRAME_CONTROL, &data).await
+        } else if let Some(sender) = sender {
             sender.send(data).await?;
             Ok(())
         } else {
@@ -108,6 +459,7 @@ impl PeerServerInfo {
         }
     }
 
+    #[allow(dead_code)]
     pub fn send_datagram(&self, data: Bytes) -> Result<()> {
         let conn = {
             let guard = self.inner.read();
@@ -119,6 +471,31 @@ impl PeerServerInfo {
             Ok(())
         } else {
             bail!("Not connected")
+        }
+    }
+
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        let conn = {
+            let guard = self.inner.read();
+            guard.connection.clone()
+        };
+        conn.and_then(|c| c.max_datagram_size())
+    }
+
+    fn send_datagram_checked(&self, data: Bytes) -> Result<(), PeerDatagramError> {
+        let conn = {
+            let guard = self.inner.read();
+            guard.connection.clone()
+        };
+
+        let Some(conn) = conn else {
+            return Err(PeerDatagramError::Other(anyhow::anyhow!("Not connected")));
+        };
+
+        match conn.send_datagram(data) {
+            Ok(()) => Ok(()),
+            Err(quinn::SendDatagramError::TooLarge) => Err(PeerDatagramError::TooLarge),
+            Err(e) => Err(PeerDatagramError::Other(e.into())),
         }
     }
 }
@@ -141,6 +518,7 @@ impl IpRouteInfo {
 
 pub struct PeerServerManager {
     token_hash: String,
+    transport_mode: PeerTransportMode,
     network_state_provider: NetworkStateProvider,
     peer_servers: Arc<parking_lot::RwLock<Vec<Arc<PeerServerInfo>>>>,
     // network_code -> (ip -> 路由列表)，按延迟排序取 top N
@@ -168,18 +546,467 @@ impl PeerServerManager {
             })
             .unwrap_or_default()
     }
+    #[allow(dead_code)]
     pub fn new(token: String, network_state_provider: NetworkStateProvider) -> Self {
+        Self::new_with_transport(token, network_state_provider, PeerTransportMode::Quic)
+    }
+
+    pub fn new_with_transport(
+        token: String,
+        network_state_provider: NetworkStateProvider,
+        transport_mode: PeerTransportMode,
+    ) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(token.as_bytes());
         let token_hash = hex::encode(hasher.finalize());
 
         Self {
             token_hash,
+            transport_mode,
             network_state_provider,
             peer_servers: Arc::new(parking_lot::RwLock::new(Vec::new())),
             ip_to_routes: Arc::new(DashMap::new()),
             outbound_tasks: Arc::new(DashMap::new()),
         }
+    }
+
+    pub async fn start_udp_server(self: Arc<Self>, bind_addr: SocketAddr) -> Result<()> {
+        self.start_udp_server_inner(bind_addr).await.map(|_| ())
+    }
+
+    pub async fn start_tcp_server(self: Arc<Self>, bind_addr: SocketAddr) -> Result<()> {
+        self.start_tcp_server_inner(bind_addr).await.map(|_| ())
+    }
+
+    async fn start_tcp_server_inner(self: Arc<Self>, bind_addr: SocketAddr) -> Result<SocketAddr> {
+        let std_listener = crate::utils::net::bind_tcp_listener(bind_addr)
+            .with_context(|| format!("tcp peer server bind error: {}", bind_addr))?;
+        let local_addr = std_listener.local_addr()?;
+        let listener = TcpListener::from_std(std_listener)?;
+
+        log::info!("Peer TCP server listening on: {}", local_addr);
+
+        let manager = self.clone();
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, remote_addr)) => {
+                        let _ = stream.set_nodelay(true);
+                        log::info!("TCP peer connection from: {}", remote_addr);
+                        let mgr = manager.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) =
+                                mgr.handle_tcp_peer_connection(stream, remote_addr).await
+                            {
+                                log::warn!(
+                                    "handle_tcp_peer_connection error: {:?}, addr={}",
+                                    e,
+                                    remote_addr
+                                );
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        log::error!("tcp peer accept error: {:?}", e);
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            }
+        });
+
+        Ok(local_addr)
+    }
+
+    async fn handle_tcp_peer_connection(
+        self: Arc<Self>,
+        stream: TcpStream,
+        addr: SocketAddr,
+    ) -> Result<()> {
+        let (read_half, write_half) = stream.into_split();
+        let mut framed_read = FramedRead::new(read_half, LengthDelimitedCodec::new());
+        let mut framed_write = FramedWrite::new(write_half, LengthDelimitedCodec::new());
+
+        let first = tokio::time::timeout(Duration::from_secs(5), framed_read.next()).await;
+        let Ok(first) = first else {
+            bail!("tcp peer auth timeout");
+        };
+        let Some(first) = first else {
+            bail!("tcp peer connection closed");
+        };
+        let buf = first?;
+
+        let msg = ServerMessage::decode(&buf[..])?;
+        let ServerMessage {
+            payload: Some(Payload::AuthReq(auth_req)),
+        } = msg
+        else {
+            bail!("expected tcp auth request");
+        };
+
+        if auth_req.token_hash != self.token_hash {
+            let response = ServerMessage {
+                payload: Some(Payload::AuthRes(ServerAuthResponse {
+                    success: false,
+                    message: "Invalid token".to_string(),
+                })),
+            };
+            let _ = framed_write
+                .send(response.encode_bytes_mut().freeze())
+                .await;
+            bail!("Invalid TCP token from peer");
+        }
+
+        log::info!("TCP peer server authenticated from: {}", addr);
+
+        let response = ServerMessage {
+            payload: Some(Payload::AuthRes(ServerAuthResponse {
+                success: true,
+                message: "OK".to_string(),
+            })),
+        };
+        framed_write
+            .send(response.encode_bytes_mut().freeze())
+            .await?;
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(TCP_PEER_CHANNEL_CAPACITY);
+        let peer_info = Arc::new(PeerServerInfo::new(addr.to_string(), false));
+        peer_info.set_connected_tcp(tx);
+        self.peer_servers.write().push(peer_info.clone());
+
+        self.run_tcp_peer_loop(peer_info, framed_write, framed_read, rx)
+            .await;
+
+        Ok(())
+    }
+
+    async fn run_tcp_peer_loop(
+        &self,
+        peer_info: Arc<PeerServerInfo>,
+        mut framed_write: FramedWrite<tokio::net::tcp::OwnedWriteHalf, LengthDelimitedCodec>,
+        mut framed_read: FramedRead<tokio::net::tcp::OwnedReadHalf, LengthDelimitedCodec>,
+        mut rx: tokio::sync::mpsc::Receiver<Bytes>,
+    ) {
+        let write_handle = tokio::spawn(async move {
+            while let Some(data) = rx.recv().await {
+                if let Err(e) = framed_write.feed(data).await {
+                    log::warn!("tcp peer send error: {}", e);
+                    break;
+                }
+                let mut send_failed = false;
+                for _ in 1..TCP_PEER_WRITE_BATCH_LIMIT {
+                    match rx.try_recv() {
+                        Ok(next) => {
+                            if let Err(e) = framed_write.feed(next).await {
+                                log::warn!("tcp peer send error: {}", e);
+                                send_failed = true;
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if send_failed {
+                    break;
+                }
+                if let Err(e) = framed_write.flush().await {
+                    log::warn!("tcp peer flush error: {}", e);
+                    break;
+                }
+            }
+        });
+
+        let mut network_codes = HashSet::<String>::new();
+        let mut last_recv = Instant::now();
+
+        let mut network_sync_interval =
+            tokio::time::interval(Duration::from_secs(NETWORK_SYNC_INTERVAL_SECS));
+        network_sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut ping_interval =
+            tokio::time::interval(Duration::from_secs(TCP_PEER_PING_INTERVAL_SECS));
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                rs = framed_read.next() => {
+                    match rs {
+                        Some(Ok(bytes)) => {
+                            last_recv = Instant::now();
+                            let frozen = bytes.freeze();
+                            if let Ok(ServerMessage {
+                                payload: Some(Payload::ForwardData(forward)),
+                            }) = ServerMessage::decode(&frozen[..])
+                            {
+                                self.handle_forward_data(forward).await;
+                            } else if let Err(e) = self
+                                .handle_peer_message(&peer_info, &mut network_codes, frozen)
+                                .await
+                            {
+                                log::error!("handle_tcp_peer_message error: {:?}", e);
+                            }
+                        }
+                        Some(Err(e)) => {
+                            log::warn!("tcp peer recv error: {}", e);
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+                _ = network_sync_interval.tick() => {
+                    if let Err(e) = self.pull_client_info_from_peer(&peer_info).await {
+                        log::warn!(
+                            "Failed to pull client info from TCP peer {}: {:?}",
+                            peer_info.get_addr(),
+                            e
+                        );
+                        break;
+                    }
+                }
+                _ = ping_interval.tick() => {
+                    if last_recv.elapsed() > Duration::from_secs(TCP_PEER_IDLE_TIMEOUT_SECS) {
+                        log::warn!(
+                            "TCP peer {} idle timeout ({}s), closing",
+                            peer_info.get_addr(),
+                            TCP_PEER_IDLE_TIMEOUT_SECS
+                        );
+                        break;
+                    }
+                    if let Err(e) = self.ping_peer(&peer_info).await {
+                        log::warn!("Failed to ping TCP peer {}: {:?}", peer_info.get_addr(), e);
+                        break;
+                    }
+                }
+            }
+        }
+
+        write_handle.abort();
+        peer_info.set_disconnected();
+        self.cleanup_routes(&peer_info, &network_codes);
+        self.peer_servers
+            .write()
+            .retain(|p| !Arc::ptr_eq(p, &peer_info));
+        log::info!("TCP peer connection closed: {}", peer_info.get_addr());
+    }
+
+    async fn start_udp_server_inner(self: Arc<Self>, bind_addr: SocketAddr) -> Result<SocketAddr> {
+        let std_socket = crate::utils::net::bind_udp_socket(bind_addr)
+            .with_context(|| format!("udp peer server bind error: {}", bind_addr))?;
+        let local_addr = std_socket.local_addr()?;
+        let socket = Arc::new(UdpSocket::from_std(std_socket)?);
+        let sessions = Arc::new(DashMap::<u64, Arc<UdpInboundSession>>::new());
+
+        log::info!("Peer UDP server listening on: {}", local_addr);
+
+        let manager = self.clone();
+        tokio::spawn(async move {
+            manager.udp_accept_loop(socket, sessions).await;
+        });
+
+        Ok(local_addr)
+    }
+
+    async fn udp_accept_loop(
+        self: Arc<Self>,
+        socket: Arc<UdpSocket>,
+        sessions: Arc<DashMap<u64, Arc<UdpInboundSession>>>,
+    ) {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            let (len, remote_addr) = match socket.recv_from(&mut buf).await {
+                Ok(v) => v,
+                Err(e) => {
+                    log::warn!("udp peer recv_from error: {:?}", e);
+                    continue;
+                }
+            };
+            let Some(frame) = parse_udp_frame(&buf[..len]) else {
+                continue;
+            };
+
+            if let Some(session) = sessions.get(&frame.session_id).map(|s| s.value().clone()) {
+                session.udp_sender.update_target(remote_addr);
+                *session.last_recv.lock() = Instant::now();
+
+                let payload = match frame.frame_type {
+                    UDP_FRAME_DATA | UDP_FRAME_CONTROL => Bytes::copy_from_slice(frame.body),
+                    UDP_FRAME_FRAG => {
+                        let Some(assembled) =
+                            session.reassembler.lock().push(frame.frag_count, frame.body)
+                        else {
+                            continue;
+                        };
+                        assembled
+                    }
+                    _ => continue,
+                };
+
+                if frame.frame_type == UDP_FRAME_DATA
+                    && let Ok(ServerMessage {
+                        payload: Some(Payload::ForwardData(forward)),
+                    }) = ServerMessage::decode(&payload[..])
+                {
+                    self.handle_forward_data(forward).await;
+                    continue;
+                }
+
+                match ServerMessage::decode(&payload[..]) {
+                    Ok(ServerMessage {
+                        payload: Some(Payload::AuthReq(auth_req)),
+                    }) => {
+                        if auth_req.token_hash == self.token_hash {
+                            let response = ServerMessage {
+                                payload: Some(Payload::AuthRes(ServerAuthResponse {
+                                    success: true,
+                                    message: "OK".to_string(),
+                                })),
+                            };
+                            let _ = session
+                                .udp_sender
+                                .send_payload(
+                                    UDP_FRAME_CONTROL,
+                                    &response.encode_bytes_mut().freeze(),
+                                )
+                                .await;
+                        }
+                    }
+                    Ok(_) => {
+                        let mut codes = session.network_codes.lock().await;
+                        if let Err(e) = self
+                            .handle_peer_message(&session.peer_info, &mut codes, payload)
+                            .await
+                        {
+                            log::error!("handle_udp_peer_message error: {:?}", e);
+                        }
+                    }
+                    Err(e) => {
+                        log::debug!("udp peer decode error from {}: {:?}", remote_addr, e);
+                    }
+                }
+                continue;
+            }
+
+            if frame.frame_type != UDP_FRAME_CONTROL {
+                continue;
+            }
+            let Ok(ServerMessage {
+                payload: Some(Payload::AuthReq(auth_req)),
+            }) = ServerMessage::decode(frame.body)
+            else {
+                continue;
+            };
+
+            let udp_sender =
+                UdpPeerSender::new_unconnected(socket.clone(), remote_addr, frame.session_id);
+            if auth_req.token_hash != self.token_hash {
+                let response = ServerMessage {
+                    payload: Some(Payload::AuthRes(ServerAuthResponse {
+                        success: false,
+                        message: "Invalid token".to_string(),
+                    })),
+                };
+                let _ = udp_sender
+                    .send_payload(UDP_FRAME_CONTROL, &response.encode_bytes_mut().freeze())
+                    .await;
+                log::warn!("Invalid UDP peer token from: {}", remote_addr);
+                continue;
+            }
+
+            log::info!(
+                "UDP peer server authenticated from: {} (session={})",
+                remote_addr,
+                frame.session_id
+            );
+            let response = ServerMessage {
+                payload: Some(Payload::AuthRes(ServerAuthResponse {
+                    success: true,
+                    message: "OK".to_string(),
+                })),
+            };
+            if let Err(e) = udp_sender
+                .send_payload(UDP_FRAME_CONTROL, &response.encode_bytes_mut().freeze())
+                .await
+            {
+                log::warn!("Failed to send UDP AuthRes to {}: {:?}", remote_addr, e);
+                continue;
+            }
+
+            let peer_info = Arc::new(PeerServerInfo::new(remote_addr.to_string(), false));
+            peer_info.set_connected_udp(udp_sender.clone());
+            self.peer_servers.write().push(peer_info.clone());
+
+            let session = Arc::new(UdpInboundSession {
+                peer_info: peer_info.clone(),
+                udp_sender,
+                last_recv: Arc::new(parking_lot::Mutex::new(Instant::now())),
+                network_codes: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+                reassembler: parking_lot::Mutex::new(UdpReassembler::default()),
+            });
+            sessions.insert(frame.session_id, session.clone());
+
+            let manager = self.clone();
+            let sessions_ref = sessions.clone();
+            let session_id = frame.session_id;
+            tokio::spawn(async move {
+                manager
+                    .run_udp_inbound_maintenance(session_id, session, sessions_ref)
+                    .await;
+            });
+        }
+    }
+
+    async fn run_udp_inbound_maintenance(
+        self: Arc<Self>,
+        session_id: u64,
+        session: Arc<UdpInboundSession>,
+        sessions: Arc<DashMap<u64, Arc<UdpInboundSession>>>,
+    ) {
+        let mut ping_interval =
+            tokio::time::interval(Duration::from_secs(UDP_PEER_PING_INTERVAL_SECS));
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut network_sync_interval =
+            tokio::time::interval(Duration::from_secs(NETWORK_SYNC_INTERVAL_SECS));
+        network_sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = ping_interval.tick() => {
+                    if session.last_recv.lock().elapsed() > Duration::from_secs(UDP_PEER_IDLE_TIMEOUT_SECS) {
+                        log::info!(
+                            "UDP peer session {} ({}) idle timeout, closing",
+                            session_id,
+                            session.peer_info.get_addr()
+                        );
+                        break;
+                    }
+                    if let Err(e) = self.ping_peer(&session.peer_info).await {
+                        log::warn!("Failed to ping UDP peer {}: {:?}", session.peer_info.get_addr(), e);
+                    }
+                }
+                _ = network_sync_interval.tick() => {
+                    if let Err(e) = self.pull_client_info_from_peer(&session.peer_info).await {
+                        log::warn!(
+                            "Failed to pull client info from UDP peer {}: {:?}",
+                            session.peer_info.get_addr(),
+                            e
+                        );
+                    }
+                }
+            }
+        }
+
+        sessions.remove(&session_id);
+        session.peer_info.set_disconnected();
+        let codes = session.network_codes.lock().await;
+        self.cleanup_routes(&session.peer_info, &codes);
+        self.peer_servers
+            .write()
+            .retain(|p| !Arc::ptr_eq(p, &session.peer_info));
+        log::info!(
+            "UDP peer connection closed: {} (session={})",
+            session.peer_info.get_addr(),
+            session_id
+        );
     }
 
     pub async fn start_server(
@@ -195,7 +1022,8 @@ impl PeerServerManager {
 
         let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(config)
             .map_err(|e| anyhow::anyhow!("QUIC TLS config error: {:?}", e))?;
-        let server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
+        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
+        server_config.transport_config(build_peer_transport_config()?);
         let runtime = quinn::default_runtime().context("no QUIC async runtime found")?;
         let endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
@@ -283,8 +1111,28 @@ impl PeerServerManager {
         loop {
             tokio::select! {
                 Some(data) = rx.recv() => {
-                    if let Err(e) = framed_write.send(data).await {
+                    if let Err(e) = framed_write.feed(data).await {
                         log::warn!("peer send error: {}", e);
+                        break;
+                    }
+                    let mut send_failed = false;
+                    for _ in 1..PEER_STREAM_WRITE_BATCH_LIMIT {
+                        match rx.try_recv() {
+                            Ok(next) => {
+                                if let Err(e) = framed_write.feed(next).await {
+                                    log::warn!("peer send error: {}", e);
+                                    send_failed = true;
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if send_failed {
+                        break;
+                    }
+                    if let Err(e) = framed_write.flush().await {
+                        log::warn!("peer send flush error: {}", e);
                         break;
                     }
                 }
@@ -455,21 +1303,242 @@ impl PeerServerManager {
     }
 
     async fn connect_to_peer_once(self: Arc<Self>, peer_addr: String) -> Result<()> {
+        match self.transport_mode {
+            PeerTransportMode::Quic => self.connect_to_peer_once_quic(peer_addr).await,
+            PeerTransportMode::Udp => self.connect_to_peer_once_udp(peer_addr).await,
+            PeerTransportMode::Tcp => self.connect_to_peer_once_tcp(peer_addr).await,
+        }
+    }
+
+    async fn connect_to_peer_once_tcp(self: Arc<Self>, peer_addr: String) -> Result<()> {
+        let addr = resolve_peer_addr(&peer_addr).await?;
+        let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
+            .await
+            .with_context(|| format!("tcp peer connect timeout: {}", peer_addr))?
+            .with_context(|| format!("tcp peer connect error: {}", peer_addr))?;
+        let _ = stream.set_nodelay(true);
+
+        let (read_half, write_half) = stream.into_split();
+        let mut framed_read = FramedRead::new(read_half, LengthDelimitedCodec::new());
+        let mut framed_write = FramedWrite::new(write_half, LengthDelimitedCodec::new());
+
+        let auth_req = ServerMessage {
+            payload: Some(Payload::AuthReq(ServerAuthRequest {
+                token_hash: self.token_hash.clone(),
+            })),
+        };
+        framed_write
+            .send(auth_req.encode_bytes_mut().freeze())
+            .await?;
+
+        let response = tokio::time::timeout(Duration::from_secs(5), framed_read.next()).await;
+        let Ok(Some(Ok(buf))) = response else {
+            bail!("TCP peer auth response timeout or error");
+        };
+
+        let msg = ServerMessage::decode(&buf[..])?;
+        let ServerMessage {
+            payload: Some(Payload::AuthRes(auth_res)),
+        } = msg
+        else {
+            bail!("expected TCP auth response");
+        };
+
+        if !auth_res.success {
+            bail!("TCP peer auth failed: {}", auth_res.message);
+        }
+
+        log::info!("Connected to peer server via raw TCP: {}", peer_addr);
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(TCP_PEER_CHANNEL_CAPACITY);
+        let peer_info = Arc::new(PeerServerInfo::new(peer_addr.clone(), true));
+        peer_info.set_connected_tcp(tx);
+        self.peer_servers.write().push(peer_info.clone());
+
+        self.run_tcp_peer_loop(peer_info, framed_write, framed_read, rx)
+            .await;
+
+        Ok(())
+    }
+
+    async fn connect_to_peer_once_udp(self: Arc<Self>, peer_addr: String) -> Result<()> {
+        let addr = resolve_peer_addr(&peer_addr).await?;
+        let bind_addr: SocketAddr = if addr.is_ipv6() {
+            "[::]:0".parse()?
+        } else {
+            "0.0.0.0:0".parse()?
+        };
+        let std_socket = crate::utils::net::bind_udp_socket(bind_addr)?;
+        let socket = Arc::new(UdpSocket::from_std(std_socket)?);
+        socket.connect(addr).await?;
+
+        let mut session_id = rand::random::<u64>();
+        if session_id == 0 {
+            session_id = 1;
+        }
+        let udp_sender = UdpPeerSender::new_connected(socket.clone(), session_id);
+
+        let auth_req = ServerMessage {
+            payload: Some(Payload::AuthReq(ServerAuthRequest {
+                token_hash: self.token_hash.clone(),
+            })),
+        };
+        let auth_bytes = auth_req.encode_bytes_mut().freeze();
+
+        let mut recv_buf = vec![0u8; 65535];
+        let auth_deadline = Instant::now() + Duration::from_secs(UDP_PEER_AUTH_TIMEOUT_SECS);
+        let mut authed = false;
+        while Instant::now() < auth_deadline {
+            udp_sender.send_payload(UDP_FRAME_CONTROL, &auth_bytes).await?;
+            let remaining = auth_deadline.saturating_duration_since(Instant::now());
+            let wait = remaining.min(Duration::from_secs(1));
+            match tokio::time::timeout(wait, socket.recv(&mut recv_buf)).await {
+                Ok(Ok(len)) => {
+                    let Some(frame) = parse_udp_frame(&recv_buf[..len]) else {
+                        continue;
+                    };
+                    if frame.session_id != session_id || frame.frame_type != UDP_FRAME_CONTROL {
+                        continue;
+                    }
+                    if let Ok(ServerMessage {
+                        payload: Some(Payload::AuthRes(auth_res)),
+                    }) = ServerMessage::decode(frame.body)
+                    {
+                        if !auth_res.success {
+                            bail!("UDP peer auth failed: {}", auth_res.message);
+                        }
+                        authed = true;
+                        break;
+                    }
+                }
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => continue,
+            }
+        }
+        if !authed {
+            bail!("UDP peer auth response timeout");
+        }
+
+        log::info!(
+            "Connected to peer server via raw UDP: {} (session={})",
+            peer_addr,
+            session_id
+        );
+
+        let peer_info = Arc::new(PeerServerInfo::new(peer_addr.clone(), true));
+        peer_info.set_connected_udp(udp_sender);
+        self.peer_servers.write().push(peer_info.clone());
+
+        let mut network_codes = HashSet::<String>::new();
+        let mut reassembler = UdpReassembler::default();
+        let mut last_recv = Instant::now();
+
+        let mut network_sync_interval =
+            tokio::time::interval(Duration::from_secs(NETWORK_SYNC_INTERVAL_SECS));
+        network_sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut ping_interval =
+            tokio::time::interval(Duration::from_secs(UDP_PEER_PING_INTERVAL_SECS));
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                res = socket.recv(&mut recv_buf) => {
+                    match res {
+                        Ok(len) => {
+                            let Some(frame) = parse_udp_frame(&recv_buf[..len]) else {
+                                continue;
+                            };
+                            if frame.session_id != session_id {
+                                continue;
+                            }
+                            last_recv = Instant::now();
+                            let payload = match frame.frame_type {
+                                UDP_FRAME_DATA | UDP_FRAME_CONTROL => Bytes::copy_from_slice(frame.body),
+                                UDP_FRAME_FRAG => {
+                                    let Some(assembled) = reassembler.push(frame.frag_count, frame.body) else {
+                                        continue;
+                                    };
+                                    assembled
+                                }
+                                _ => continue,
+                            };
+                            if frame.frame_type == UDP_FRAME_DATA
+                                && let Ok(ServerMessage {
+                                    payload: Some(Payload::ForwardData(forward)),
+                                }) = ServerMessage::decode(&payload[..])
+                            {
+                                self.handle_forward_data(forward).await;
+                                continue;
+                            }
+                            if let Err(e) = self
+                                .handle_peer_message(&peer_info, &mut network_codes, payload)
+                                .await
+                            {
+                                log::error!("handle_udp_peer_message error: {:?}", e);
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!("UDP peer recv error: {:?}", e);
+                            break;
+                        }
+                    }
+                }
+                _ = network_sync_interval.tick() => {
+                    if let Err(e) = self.pull_client_info_from_peer(&peer_info).await {
+                        log::warn!("Failed to pull client info from UDP peer {}: {:?}", peer_addr, e);
+                    }
+                }
+                _ = ping_interval.tick() => {
+                    if last_recv.elapsed() > Duration::from_secs(UDP_PEER_IDLE_TIMEOUT_SECS) {
+                        log::warn!("UDP peer {} idle timeout ({}s), reconnecting", peer_addr, UDP_PEER_IDLE_TIMEOUT_SECS);
+                        break;
+                    }
+                    if let Err(e) = self.ping_peer(&peer_info).await {
+                        log::warn!("Failed to ping UDP peer {}: {:?}", peer_addr, e);
+                    }
+                }
+            }
+        }
+
+        peer_info.set_disconnected();
+        self.cleanup_routes(&peer_info, &network_codes);
+        self.peer_servers
+            .write()
+            .retain(|p| !Arc::ptr_eq(p, &peer_info));
+        log::info!("UDP peer connection closed: {}", peer_addr);
+        Ok(())
+    }
+
+    async fn connect_to_peer_once_quic(self: Arc<Self>, peer_addr: String) -> Result<()> {
         let client_crypto = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
             .with_no_client_auth();
 
-        let client_config = ClientConfig::new(Arc::new(
+        let mut client_config = ClientConfig::new(Arc::new(
             QuicClientConfig::try_from(client_crypto)
                 .map_err(|e| anyhow::anyhow!("QUIC client config error: {:?}", e))?,
         ));
+        client_config.transport_config(build_peer_transport_config()?);
 
-        let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
+        let addr = resolve_peer_addr(&peer_addr).await?;
+        let bind_addr: SocketAddr = if addr.is_ipv6() {
+            "[::]:0".parse()?
+        } else {
+            "0.0.0.0:0".parse()?
+        };
+        let runtime = quinn::default_runtime().context("no QUIC async runtime found")?;
+        let mut endpoint = Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            crate::utils::net::bind_udp_socket(bind_addr)?,
+            runtime,
+        )?;
         endpoint.set_default_client_config(client_config);
 
-        let addr: SocketAddr = peer_addr.parse()?;
-        let connection = endpoint.connect(addr, "localhost")?.await?;
+        let server_name = extract_peer_server_name(&peer_addr);
+        let connection = endpoint.connect(addr, server_name)?.await?;
         let (send_stream, recv_stream) = connection.open_bi().await?;
 
         let mut framed_write = FramedWrite::new(send_stream, LengthDelimitedCodec::new());
@@ -1226,7 +2295,7 @@ impl PeerServerManager {
             .unwrap_or_default()
     }
 
-    /// 通过 QUIC datagram 转发到指定 peer
+    /// 转发到指定 peer：UDP 模式直接发送原始 UDP（超长自动分片）；QUIC 模式走 datagram + 超长回退 stream
     pub async fn forward_to_peer(
         &self,
         peer_info: &Arc<PeerServerInfo>,
@@ -1242,11 +2311,82 @@ impl PeerServerManager {
 
         let msg_bytes = forward_msg.encode_bytes_mut().freeze();
 
-        if let Err(e) = peer_info.send_datagram(msg_bytes) {
-            log::warn!("Failed to send datagram to peer: {:?}", e);
+        if let Some(tcp_sender) = peer_info.tcp_sender() {
+            return match tcp_sender.try_send(msg_bytes) {
+                Ok(()) => {
+                    log::debug!(
+                        "Forwarded data via raw TCP to peer server: {}",
+                        peer_info.get_addr()
+                    );
+                    true
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    log::debug!(
+                        "TCP peer send queue full for {}, dropping packet",
+                        peer_info.get_addr()
+                    );
+                    true
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+            };
+        }
+
+        if let Some(udp_sender) = peer_info.udp_sender() {
+            return match udp_sender.send_payload(UDP_FRAME_DATA, &msg_bytes).await {
+                Ok(()) => {
+                    log::debug!(
+                        "Forwarded data via raw UDP to peer server: {}",
+                        peer_info.get_addr()
+                    );
+                    true
+                }
+                Err(e) => {
+                    log::warn!("Failed to send raw UDP packet to peer: {:?}", e);
+                    false
+                }
+            };
+        }
+
+        let datagram_limit = peer_info
+            .max_datagram_size()
+            .map(|size| size.min(PEER_MAX_DATAGRAM_PAYLOAD))
+            .unwrap_or(PEER_MAX_DATAGRAM_PAYLOAD);
+
+        if msg_bytes.len() <= datagram_limit {
+            match peer_info.send_datagram_checked(msg_bytes.clone()) {
+                Ok(()) => {
+                    log::debug!("Forwarded data to peer server: {}", peer_info.get_addr());
+                    return true;
+                }
+                Err(PeerDatagramError::TooLarge) => {
+                    log::debug!(
+                        "Peer datagram too large ({} bytes) for {}, falling back to stream",
+                        msg_bytes.len(),
+                        peer_info.get_addr()
+                    );
+                }
+                Err(PeerDatagramError::Other(e)) => {
+                    log::warn!("Failed to send datagram to peer: {:?}", e);
+                    return false;
+                }
+            }
+        } else {
+            log::debug!(
+                "Payload {} bytes exceeds peer datagram MTU budget {} for {}, sending via stream",
+                msg_bytes.len(),
+                datagram_limit,
+                peer_info.get_addr()
+            );
+        }
+
+        if let Err(e) = peer_info.send(msg_bytes).await {
+            log::warn!("Failed to send oversized packet via peer stream: {:?}", e);
             false
         } else {
-            log::debug!("Forwarded data to peer server: {}", peer_info.get_addr());
+            log::debug!(
+                "Forwarded oversized data via stream to peer server: {}",
+                peer_info.get_addr()
+            );
             true
         }
     }
@@ -1375,6 +2515,7 @@ impl Clone for PeerServerManager {
     fn clone(&self) -> Self {
         Self {
             token_hash: self.token_hash.clone(),
+            transport_mode: self.transport_mode,
             network_state_provider: self.network_state_provider.clone(),
             peer_servers: self.peer_servers.clone(),
             ip_to_routes: self.ip_to_routes.clone(),
@@ -1429,8 +2570,9 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
 #[cfg(test)]
 mod tests {
     use super::{
-        IpRouteInfo, PeerServerInfo, PeerServerManager, SkipServerVerification,
-        canonical_subnet_snapshot,
+        IpRouteInfo, PEER_MAX_DATAGRAM_PAYLOAD, PeerServerInfo, PeerServerManager,
+        SkipServerVerification, build_peer_transport_config, canonical_subnet_snapshot,
+        extract_peer_server_name, resolve_peer_addr,
     };
     use crate::protocol::ProtoToBytesMut;
     use crate::protocol::control_message::{RegRequestMsg, RegistrationMode};
@@ -1792,5 +2934,422 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(same.ip, distinct.ip);
+    }
+
+    #[test]
+    fn peer_transport_config_and_server_name_extraction_work() {
+        assert!(build_peer_transport_config().is_ok());
+        assert_eq!(extract_peer_server_name("sing-box:29873"), "sing-box");
+        assert_eq!(
+            extract_peer_server_name("yc.example.com:29873"),
+            "yc.example.com"
+        );
+        assert_eq!(extract_peer_server_name("127.0.0.1:29873"), "localhost");
+        assert_eq!(extract_peer_server_name("[::1]:29873"), "localhost");
+    }
+
+    #[tokio::test]
+    async fn resolve_peer_addr_supports_ip_and_hostname() {
+        let ip_resolved = resolve_peer_addr("127.0.0.1:29873").await.unwrap();
+        assert_eq!(ip_resolved, "127.0.0.1:29873".parse().unwrap());
+
+        let host_resolved = resolve_peer_addr("localhost:29873").await.unwrap();
+        assert_eq!(host_resolved.port(), 29873);
+        assert!(host_resolved.ip().is_loopback());
+    }
+
+    #[tokio::test]
+    async fn forward_to_peer_delivers_small_and_oversized_packets_via_hostname() {
+        let server_manager = Arc::new(manager());
+        let client_manager = Arc::new(manager());
+
+        let net = "10.31.0.0/24".parse::<Ipv4Net>().unwrap();
+        let gateway = Ipv4Addr::new(10, 31, 0, 1);
+        let target_ip = Ipv4Addr::new(10, 31, 0, 2);
+        let state = Arc::new(
+            NetworkState::new_from_db("net-mtu".to_string(), net, gateway, Duration::from_secs(60))
+                .await,
+        );
+        let (client_tx, mut client_rx) = tokio::sync::mpsc::channel(8);
+        state
+            .allocate_ip_and_get_entry(
+                RegRequestMsg {
+                    client_type: crate::protocol::control_message::ClientType::Vnt,
+                    network_code: "net-mtu".to_string(),
+                    device_id: "device-mtu".to_string(),
+                    ip: Some(target_ip),
+                    name: "device-mtu".to_string(),
+                    version: "1".to_string(),
+                    key_sign: None,
+                    ip_variable: false,
+                    server_id: 0,
+                    registration_mode: RegistrationMode::Normal,
+                    advertised_subnets: Vec::new(),
+                    allow_ikev2: false,
+                    allow_wireguard: false,
+                    subscription: None,
+                    client_instance_id: Vec::new(),
+                },
+                1,
+                client_tx,
+            )
+            .unwrap();
+        server_manager
+            .network_state_provider
+            .insert("net-mtu".to_string(), state);
+
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert = certified.cert.der().clone();
+        let key = PrivateKeyDer::try_from(certified.signing_key.serialize_der()).unwrap();
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        server_manager
+            .clone()
+            .start_server(
+                format!("127.0.0.1:{server_port}").parse().unwrap(),
+                vec![cert],
+                key,
+            )
+            .await
+            .unwrap();
+
+        let (_handle, stop_tx) = client_manager
+            .clone()
+            .connect_to_peer(format!("localhost:{server_port}"));
+
+        let peer = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(peer) = client_manager
+                    .get_peer_servers()
+                    .into_iter()
+                    .find(|p| p.is_connected())
+                {
+                    return peer;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("peer connected via hostname");
+
+        // 1. Small packet within datagram MTU budget
+        let mut small_bytes = BytesMut::zeroed(HEAD_LENGTH + 64);
+        {
+            let mut packet = NetPacket::new(&mut small_bytes).unwrap();
+            packet.set_msg_type(MsgType::Turn);
+            packet.set_ttl(2);
+            packet.set_src_id(u32::from(Ipv4Addr::new(10, 31, 0, 3)));
+            packet.set_dest_id(u32::from(target_ip));
+        }
+        let small_packet = small_bytes.freeze();
+        assert!(
+            client_manager
+                .forward_to_peer(&peer, "net-mtu".to_string(), small_packet.clone())
+                .await
+        );
+        let received_small = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+            .await
+            .unwrap()
+            .expect("small packet received");
+        assert_eq!(received_small, small_packet);
+
+        // 2. Oversized packet (> PEER_MAX_DATAGRAM_PAYLOAD) falls back to QUIC stream without drop
+        let mut large_bytes = BytesMut::zeroed(PEER_MAX_DATAGRAM_PAYLOAD + 250);
+        {
+            let mut packet = NetPacket::new(&mut large_bytes).unwrap();
+            packet.set_msg_type(MsgType::Turn);
+            packet.set_ttl(2);
+            packet.set_src_id(u32::from(Ipv4Addr::new(10, 31, 0, 3)));
+            packet.set_dest_id(u32::from(target_ip));
+        }
+        let large_packet = large_bytes.freeze();
+        assert!(
+            client_manager
+                .forward_to_peer(&peer, "net-mtu".to_string(), large_packet.clone())
+                .await
+        );
+        let received_large = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+            .await
+            .unwrap()
+            .expect("oversized packet received via stream fallback");
+        assert_eq!(received_large, large_packet);
+
+        let _ = stop_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn udp_peer_delivers_small_and_fragmented_packets_and_rejects_bad_token() {
+        let server_provider = NetworkStateProvider::new(Arc::new(DashMap::new()));
+        let net = "10.32.0.0/24".parse::<Ipv4Net>().unwrap();
+        let gateway = Ipv4Addr::new(10, 32, 0, 1);
+        let target_ip = Ipv4Addr::new(10, 32, 0, 2);
+        let state = Arc::new(
+            NetworkState::new_from_db("net-udp".to_string(), net, gateway, Duration::from_secs(60))
+                .await,
+        );
+        let (client_tx, mut client_rx) = tokio::sync::mpsc::channel(8);
+        state
+            .allocate_ip_and_get_entry(
+                RegRequestMsg {
+                    client_type: crate::protocol::control_message::ClientType::Vnt,
+                    network_code: "net-udp".to_string(),
+                    device_id: "device-udp".to_string(),
+                    ip: Some(target_ip),
+                    name: "device-udp".to_string(),
+                    version: "1".to_string(),
+                    key_sign: None,
+                    ip_variable: false,
+                    server_id: 0,
+                    registration_mode: RegistrationMode::Normal,
+                    advertised_subnets: Vec::new(),
+                    allow_wireguard: false,
+                    allow_ikev2: false,
+                    subscription: None,
+                    client_instance_id: Vec::new(),
+                },
+                1,
+                client_tx,
+            )
+            .unwrap();
+        server_provider.insert("net-udp".to_string(), state);
+
+        let server_manager = Arc::new(PeerServerManager::new_with_transport(
+            "udp-secret".to_string(),
+            server_provider,
+            crate::utils::config::PeerTransportMode::Udp,
+        ));
+        let server_addr = server_manager
+            .clone()
+            .start_udp_server_inner("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+
+        // 1. Bad token must be rejected
+        let bad_client = Arc::new(PeerServerManager::new_with_transport(
+            "wrong-secret".to_string(),
+            NetworkStateProvider::new(Arc::new(DashMap::new())),
+            crate::utils::config::PeerTransportMode::Udp,
+        ));
+        let err = bad_client
+            .connect_to_peer_once(format!("127.0.0.1:{}", server_addr.port()))
+            .await
+            .expect_err("bad UDP token should fail auth");
+        assert!(err.to_string().contains("auth failed"));
+
+        // 2. Valid token connects via hostname and delivers both single-frame and fragmented packets
+        let client_provider = NetworkStateProvider::new(Arc::new(DashMap::new()));
+        let client_state = Arc::new(
+            NetworkState::new_from_db("net-udp".to_string(), net, gateway, Duration::from_secs(60))
+                .await,
+        );
+        client_provider.insert("net-udp".to_string(), client_state);
+        let client_manager = Arc::new(PeerServerManager::new_with_transport(
+            "udp-secret".to_string(),
+            client_provider,
+            crate::utils::config::PeerTransportMode::Udp,
+        ));
+        let (_handle, stop_tx) = client_manager
+            .clone()
+            .connect_to_peer(format!("localhost:{}", server_addr.port()));
+
+        let peer = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(peer) = client_manager
+                    .get_peer_servers()
+                    .into_iter()
+                    .find(|p| p.is_connected())
+                {
+                    return peer;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("UDP peer connected via hostname");
+
+        // Small single-frame packet
+        let mut small_bytes = BytesMut::zeroed(HEAD_LENGTH + 128);
+        {
+            let mut packet = NetPacket::new(&mut small_bytes).unwrap();
+            packet.set_msg_type(MsgType::Turn);
+            packet.set_ttl(2);
+            packet.set_src_id(u32::from(Ipv4Addr::new(10, 32, 0, 3)));
+            packet.set_dest_id(u32::from(target_ip));
+        }
+        let small_packet = small_bytes.freeze();
+        assert!(
+            client_manager
+                .forward_to_peer(&peer, "net-udp".to_string(), small_packet.clone())
+                .await
+        );
+        let received_small = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+            .await
+            .unwrap()
+            .expect("small UDP packet received");
+        assert_eq!(received_small, small_packet);
+
+        // Oversized fragmented packet (> UDP_PEER_MAX_SINGLE_PAYLOAD)
+        let mut large_bytes = BytesMut::zeroed(super::UDP_PEER_MAX_SINGLE_PAYLOAD + 1500);
+        {
+            let mut packet = NetPacket::new(&mut large_bytes).unwrap();
+            packet.set_msg_type(MsgType::Turn);
+            packet.set_ttl(2);
+            packet.set_src_id(u32::from(Ipv4Addr::new(10, 32, 0, 3)));
+            packet.set_dest_id(u32::from(target_ip));
+        }
+        let large_packet = large_bytes.freeze();
+        assert!(
+            client_manager
+                .forward_to_peer(&peer, "net-udp".to_string(), large_packet.clone())
+                .await
+        );
+        let received_large = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+            .await
+            .unwrap()
+            .expect("fragmented UDP packet reassembled and received");
+        assert_eq!(received_large, large_packet);
+
+        // Verify peer route sync also works over raw UDP
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if client_manager
+                    .find_best_route("net-udp", target_ip)
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("UDP peer synced remote client routes");
+
+        let _ = stop_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn tcp_peer_delivers_packets_and_rejects_bad_token() {
+        let server_provider = NetworkStateProvider::new(Arc::new(DashMap::new()));
+        let net = "10.33.0.0/24".parse::<Ipv4Net>().unwrap();
+        let gateway = Ipv4Addr::new(10, 33, 0, 1);
+        let target_ip = Ipv4Addr::new(10, 33, 0, 2);
+        let state = Arc::new(
+            NetworkState::new_from_db("net-tcp".to_string(), net, gateway, Duration::from_secs(60))
+                .await,
+        );
+        let (client_tx, mut client_rx) = tokio::sync::mpsc::channel(8);
+        state
+            .allocate_ip_and_get_entry(
+                RegRequestMsg {
+                    client_type: crate::protocol::control_message::ClientType::Vnt,
+                    network_code: "net-tcp".to_string(),
+                    device_id: "device-tcp".to_string(),
+                    ip: Some(target_ip),
+                    name: "device-tcp".to_string(),
+                    version: "1".to_string(),
+                    key_sign: None,
+                    ip_variable: false,
+                    server_id: 0,
+                    registration_mode: RegistrationMode::Normal,
+                    advertised_subnets: Vec::new(),
+                    allow_wireguard: false,
+                    allow_ikev2: false,
+                    subscription: None,
+                    client_instance_id: Vec::new(),
+                },
+                1,
+                client_tx,
+            )
+            .unwrap();
+        server_provider.insert("net-tcp".to_string(), state);
+
+        let server_manager = Arc::new(PeerServerManager::new_with_transport(
+            "tcp-secret".to_string(),
+            server_provider,
+            crate::utils::config::PeerTransportMode::Tcp,
+        ));
+        let server_addr = server_manager
+            .clone()
+            .start_tcp_server_inner("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+
+        let bad_client = Arc::new(PeerServerManager::new_with_transport(
+            "wrong-secret".to_string(),
+            NetworkStateProvider::new(Arc::new(DashMap::new())),
+            crate::utils::config::PeerTransportMode::Tcp,
+        ));
+        let err = bad_client
+            .connect_to_peer_once(format!("127.0.0.1:{}", server_addr.port()))
+            .await
+            .expect_err("bad TCP token should fail auth");
+        assert!(err.to_string().contains("auth failed"));
+
+        let client_provider = NetworkStateProvider::new(Arc::new(DashMap::new()));
+        let client_state = Arc::new(
+            NetworkState::new_from_db("net-tcp".to_string(), net, gateway, Duration::from_secs(60))
+                .await,
+        );
+        client_provider.insert("net-tcp".to_string(), client_state);
+        let client_manager = Arc::new(PeerServerManager::new_with_transport(
+            "tcp-secret".to_string(),
+            client_provider,
+            crate::utils::config::PeerTransportMode::Tcp,
+        ));
+        let (_handle, stop_tx) = client_manager
+            .clone()
+            .connect_to_peer(format!("localhost:{}", server_addr.port()));
+
+        let peer = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(peer) = client_manager
+                    .get_peer_servers()
+                    .into_iter()
+                    .find(|p| p.is_connected())
+                {
+                    return peer;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("TCP peer connected via hostname");
+
+        let mut payload_bytes = BytesMut::zeroed(HEAD_LENGTH + 1340);
+        {
+            let mut packet = NetPacket::new(&mut payload_bytes).unwrap();
+            packet.set_msg_type(MsgType::Turn);
+            packet.set_ttl(2);
+            packet.set_src_id(u32::from(Ipv4Addr::new(10, 33, 0, 3)));
+            packet.set_dest_id(u32::from(target_ip));
+        }
+        let packet = payload_bytes.freeze();
+        assert!(
+            client_manager
+                .forward_to_peer(&peer, "net-tcp".to_string(), packet.clone())
+                .await
+        );
+        let received = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+            .await
+            .unwrap()
+            .expect("TCP peer packet received");
+        assert_eq!(received, packet);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if client_manager
+                    .find_best_route("net-tcp", target_ip)
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("TCP peer synced remote client routes");
+
+        let _ = stop_tx.send(());
     }
 }

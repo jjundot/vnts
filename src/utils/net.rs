@@ -37,8 +37,12 @@ pub fn bind_tcp_listener(addr: SocketAddr) -> io::Result<TcpListener> {
     Ok(listener)
 }
 
+const UDP_SOCKET_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+
 pub fn bind_udp_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
     let socket = socket(addr, Type::DGRAM, Protocol::UDP)?;
+    let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUFFER_SIZE);
+    let _ = socket.set_send_buffer_size(UDP_SOCKET_BUFFER_SIZE);
     socket.bind(&addr.into()).map_err(|error| {
         io::Error::new(
             error.kind(),

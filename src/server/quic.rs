@@ -114,8 +114,8 @@ async fn quic_stream_handle(
             .reverse_proxy
             .attach(token, framed_write, framed_read);
     }
-    let (out_sender, mut out_receiver) = tokio::sync::mpsc::channel(1024);
-    let (in_sender, mut in_receiver) = tokio::sync::mpsc::channel(1024);
+    let (out_sender, mut out_receiver) = tokio::sync::mpsc::channel(4096);
+    let (in_sender, mut in_receiver) = tokio::sync::mpsc::channel(4096);
     let mut handler = ControlHandler::new(control_service, addr, out_sender.downgrade());
 
     handler.handle_reg(&buf).await?;
@@ -125,8 +125,28 @@ async fn quic_stream_handle(
         loop {
             tokio::select! {
                 Some(data) = out_receiver.recv() => {
-                    if let Err(e) = framed_write.send(data).await {
+                    if let Err(e) = framed_write.feed(data).await {
                         log::warn!("quic framed_write send error: {},addr={addr}", e);
+                        break;
+                    }
+                    let mut send_failed = false;
+                    for _ in 1..32 {
+                        match out_receiver.try_recv() {
+                            Ok(next) => {
+                                if let Err(e) = framed_write.feed(next).await {
+                                    log::warn!("quic framed_write send error: {},addr={addr}", e);
+                                    send_failed = true;
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if send_failed {
+                        break;
+                    }
+                    if let Err(e) = framed_write.flush().await {
+                        log::warn!("quic framed_write flush error: {},addr={addr}", e);
                         break;
                     }
                 }

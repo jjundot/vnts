@@ -35,6 +35,8 @@ pub struct ConfigFile {
     pub persistence: bool,
     pub server_quic_bind: Option<SocketAddr>,
     #[serde(default)]
+    pub peer_transport: PeerTransportMode,
+    #[serde(default)]
     pub peer_servers: Vec<String>,
     pub server_token: Option<String>,
     pub ikev2: Option<Ikev2Config>,
@@ -43,6 +45,15 @@ pub struct ConfigFile {
     pub client_access: ClientAccessConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) port_mappings: Vec<crate::server::reverse_proxy::MappingRule>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PeerTransportMode {
+    #[default]
+    Quic,
+    Udp,
+    Tcp,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
@@ -231,6 +242,7 @@ impl Default for ConfigFile {
             password: Some("admin".to_string()),
             persistence: true,
             server_quic_bind: None,
+            peer_transport: PeerTransportMode::Quic,
             peer_servers: vec![],
             server_token: None,
             ikev2: None,
@@ -753,6 +765,8 @@ key = "key.pem"
 # 服务端互联配置（可选）
 # 服务端之间通信的UDP端口，不填则不启用服务端互联
 # server_quic_bind = "[::]:29873"
+# 服务端互联传输协议：quic（默认，内置QUIC/TLS加密）、udp（裸UDP）或 tcp（裸TCP，适合经本机 sing-box Hy2 有序流转发）
+# peer_transport = "quic"
 # 其他服务器地址列表
 # peer_servers = ["server1.example.com:29873", "192.168.1.100:29873"]
 # 服务器验证码，用于服务器之间的身份验证
