@@ -48,6 +48,7 @@ export interface IpGeoInfo {
 }
 
 export interface DeviceInfo {
+  tags: string[]
   device_id: string
   device_name: string
   current_device_name: string | null

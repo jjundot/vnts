@@ -36,6 +36,9 @@ const DEVICE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS devices (
             UNIQUE(device_id, network_code)
         )";
 
+static VOLATILE_DEVICE_TAGS: std::sync::RwLock<Option<HashMap<String, Vec<String>>>> =
+    std::sync::RwLock::new(None);
+
 static DB_POOL: OnceCell<SqlitePool> = OnceCell::new();
 const DB_FILE: &str = "network_control.db";
 
@@ -390,6 +393,16 @@ pub async fn init_db_pool() -> anyhow::Result<()> {
         .execute(&pool)
         .await
         .context("Failed to create devices table")?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS device_tags (
+            device_id TEXT PRIMARY KEY,
+            tags TEXT NOT NULL
+        )",
+    )
+    .execute(&pool)
+    .await
+    .context("Failed to create device tags table")?;
 
     migrate_connection_id_schema(&pool).await?;
     let _ = sqlx::query("ALTER TABLE devices ADD COLUMN ip_type INTEGER NOT NULL DEFAULT 0")
@@ -1062,6 +1075,59 @@ pub async fn load_all_wireguard_devices() -> anyhow::Result<Vec<DeviceRecord>> {
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()
         .context("Failed to decode WireGuard devices")
+}
+
+pub async fn load_device_tags(device_ids: &[&str]) -> anyhow::Result<HashMap<String, Vec<String>>> {
+    let Some(pool) = DB_POOL.get() else {
+        let tags = VOLATILE_DEVICE_TAGS.read().unwrap();
+        return Ok(device_ids
+            .iter()
+            .filter_map(|&id| {
+                tags.as_ref()?
+                    .get(id)
+                    .map(|value| (id.to_owned(), value.clone()))
+            })
+            .collect());
+    };
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT device_id, tags FROM device_tags
+         WHERE device_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(serde_json::to_string(device_ids)?)
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|(id, tags)| Ok((id, serde_json::from_str(&tags)?)))
+        .collect()
+}
+
+pub async fn set_device_tags(device_id: &str, tags: &[String]) -> anyhow::Result<()> {
+    let Some(pool) = DB_POOL.get() else {
+        let mut storage = VOLATILE_DEVICE_TAGS.write().unwrap();
+        let storage = storage.get_or_insert_with(HashMap::new);
+        if tags.is_empty() {
+            storage.remove(device_id);
+        } else {
+            storage.insert(device_id.to_owned(), tags.to_vec());
+        }
+        return Ok(());
+    };
+    if tags.is_empty() {
+        sqlx::query("DELETE FROM device_tags WHERE device_id = ?")
+            .bind(device_id)
+            .execute(pool)
+            .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO device_tags (device_id, tags) VALUES (?, ?)
+             ON CONFLICT(device_id) DO UPDATE SET tags = excluded.tags",
+        )
+        .bind(device_id)
+        .bind(serde_json::to_string(tags)?)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
 }
 
 pub async fn delete_device(network_code: &str, device_id: &str) -> anyhow::Result<bool> {

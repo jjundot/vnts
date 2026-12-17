@@ -180,6 +180,7 @@ export function useDeviceMonitor() {
         (d.ip_geo?.org && d.ip_geo.org.toLowerCase().includes(q)) ||
         (d.ip_geo?.raw_location && d.ip_geo.raw_location.toLowerCase().includes(q)) ||
         d.advertised_subnets.some((subnet) => subnet.toLowerCase().includes(q)) ||
+        d.tags?.some((tag) => tag.toLowerCase().includes(q)) ||
         d.device_id.toLowerCase().includes(q) ||
         d.device_name.toLowerCase().includes(q) ||
         Boolean(d.current_device_name?.toLowerCase().includes(q)),

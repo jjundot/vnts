@@ -75,6 +75,9 @@ const searchInputClass =
 const inputClass =
   'w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-800 outline-none transition focus:border-blue-400 focus:ring-2 focus:ring-blue-100 disabled:bg-slate-50 disabled:text-slate-500 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 dark:focus:border-blue-500 dark:focus:ring-blue-500/20 dark:disabled:bg-slate-800/50 dark:disabled:text-slate-600'
 
+const tagText = ref('')
+const tagClass = 'rounded bg-blue-50 px-1.5 py-0.5 text-xs text-blue-700 dark:bg-blue-500/15 dark:text-blue-300 break-all'
+
 function goBack() {
   router.push({ name: 'networks' })
 }
@@ -83,6 +86,12 @@ function goBack() {
 const showDeviceModal = ref(false)
 const editingDevice = ref<DeviceInfo | null>(null)
 const formSubmitting = ref(false)
+const loadingDeviceConfig = ref(false)
+let initialDeviceSettings = ''
+
+function deviceSettingsSnapshot() {
+  return JSON.stringify([deviceForm.value, vntAdvancedToml.value, vntSubscriptionServer.value])
+}
 const pendingCreateIpSuggestion = ref(false)
 const vntAdvancedToml = ref('')
 const vntAdvancedError = ref('')
@@ -396,10 +405,10 @@ function differingSessionIp(group: DeviceGroup) {
   return device.current_ip
 }
 
-async function openEditDevice(group: DeviceGroup) {
-  const device = localDevice(group)
+async function openEditDevice(device: DeviceInfo | undefined) {
   if (!device) return
   editingDevice.value = device
+  tagText.value = (device.tags ?? []).join('\n')
   deviceForm.value = {
     device_id: device.device_id,
     device_name: device.device_name,
@@ -418,6 +427,7 @@ async function openEditDevice(group: DeviceGroup) {
   vntAdvancedError.value = ''
   showDeviceModal.value = true
   if (isManagedClient(device.client_type)) {
+    loadingDeviceConfig.value = true
     try {
       const managed = await managedDeviceApi.get(networkCode.value, device.device_id)
       deviceForm.value.vnt_config = managed.client_config
@@ -426,8 +436,11 @@ async function openEditDevice(group: DeviceGroup) {
     } catch (error) {
       showDeviceModal.value = false
       toast.error(error instanceof ApiError ? error.message : '加载 VNT 配置失败')
+    } finally {
+      loadingDeviceConfig.value = false
     }
   }
+  initialDeviceSettings = deviceSettingsSnapshot()
 }
 
 function differingSessionName(group: DeviceGroup) {
@@ -438,8 +451,35 @@ function differingSessionName(group: DeviceGroup) {
   return device.current_device_name
 }
 
-async function submitDevice() {
-  if (formSubmitting.value) return
+async function submitDevice(event: SubmitEvent) {
+  if (formSubmitting.value || loadingDeviceConfig.value) return
+  const edited = editingDevice.value
+  const code = networkCode.value
+  const tags = [...new Set(tagText.value.split(/\r?\n/).map((tag) => tag.trim()).filter(Boolean))]
+  const previousTags = edited?.tags ?? []
+  const tagsChanged = edited && (tags.length !== previousTags.length || tags.some((tag, index) => tag !== previousTags[index]))
+  if (tagsChanged && (tags.length > 32 || tags.some((tag) => [...tag].length > 64 || /\p{Cc}/u.test(tag)))) {
+    toast.error('最多 32 个标签，每个最多 64 个字符，且不能包含控制字符')
+    return
+  }
+
+  if (tagsChanged && deviceSettingsSnapshot() === initialDeviceSettings) {
+    formSubmitting.value = true
+    try {
+      await deviceApi.updateTags(code, edited.device_id, tags)
+      showDeviceModal.value = false
+      toast.success('设备标签已保存')
+      for (const device of devices.value) {
+        if (device.device_id === edited.device_id && device.status !== 'Remote') device.tags = tags
+      }
+    } catch (error) {
+      toast.error(error instanceof ApiError ? error.message : '保存设备标签失败')
+    } finally {
+      formSubmitting.value = false
+    }
+    return
+  }
+  if (!(event.currentTarget as HTMLFormElement).reportValidity()) return
   if (isRemote.value && !/^[0-9]{1,9}$/.test(deviceForm.value.ip)) { toast.error('连接 ID 必须为 1～9 位纯数字'); return }
   let advancedToml = ''
   if (isManagedClient(deviceForm.value.client_type)) {
@@ -550,6 +590,16 @@ async function submitDevice() {
         if (result.subscription) await showSubscription(result.subscription)
       } else await deviceApi.add(payload)
     }
+    if (tagsChanged) {
+      try {
+        const savedTags = await deviceApi.updateTags(code, edited.device_id, tags)
+        edited.tags = savedTags
+      } catch (error) {
+        const detail = error instanceof ApiError ? error.message : '保存设备标签失败'
+        toast.error(`设备设置已保存，标签保存失败：${detail}`)
+        return
+      }
+    }
     showDeviceModal.value = false
     if (managedMutation) {
       const message = {
@@ -659,7 +709,7 @@ async function executeDelete() {
       <div class="flex w-full items-center gap-3 lg:w-auto">
         <div class="relative min-w-0 flex-1 lg:w-72">
           <Search :size="15" class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
-          <input v-model="search" type="text" :class="searchInputClass" :placeholder="isRemote ? '搜索连接 ID 或设备唯一标识...' : '搜索 IP 或设备 ID...'" />
+          <input v-model="search" type="text" :class="searchInputClass" :placeholder="isRemote ? '搜索连接 ID、设备唯一标识或标签…' : '搜索 IP、设备 ID 或标签…'" />
         </div>
         <button
           class="flex shrink-0 items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-semibold text-white transition hover:bg-blue-700"
@@ -758,6 +808,9 @@ async function executeDelete() {
                   </span>
                 </div>
                 <div class="font-mono text-xs text-slate-400 dark:text-slate-500">{{ group.devices[0]?.device_id }}</div>
+                <div v-if="group.devices[0]?.tags?.length" class="mt-1 flex max-w-72 flex-wrap gap-1">
+                  <span v-for="tag in group.devices[0]?.tags" :key="tag" :class="tagClass">{{ tag }}</span>
+                </div>
                 <div v-if="differingSessionName(group)" class="mt-0.5 text-xs text-amber-600 dark:text-amber-400">
                   当前名称：{{ differingSessionName(group) }}
                 </div>
@@ -852,7 +905,7 @@ async function executeDelete() {
                     v-if="localDevice(group)"
                     class="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 transition hover:bg-blue-50 hover:text-blue-600 dark:text-slate-500 dark:hover:bg-blue-500/10 dark:hover:text-blue-400"
                     title="编辑设备"
-                    @click="openEditDevice(group)"
+                    @click="openEditDevice(localDevice(group))"
                   >
                     <Pencil :size="15" />
                   </button>
@@ -923,6 +976,9 @@ async function executeDelete() {
                 </span>
                 <span v-else class="text-xs font-medium text-emerald-600 dark:text-emerald-400">本地</span>
                 <span class="ml-2 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500 dark:bg-slate-700 dark:text-slate-300">{{ dev.client_type || 'VNT' }}</span>
+                <div v-if="dev.tags?.length" class="mt-1 flex max-w-72 flex-wrap gap-1">
+                  <span v-for="tag in dev.tags" :key="tag" :class="tagClass">{{ tag }}</span>
+                </div>
               </td>
               <td class="px-4 py-3 text-xs text-slate-400 dark:text-slate-500">-</td>
               <td v-if="!isRemote" class="px-4 py-3">
@@ -951,7 +1007,14 @@ async function executeDelete() {
                 <div class="mt-0.5 text-blue-600 dark:text-blue-400">↓ {{ formatSpeed(dev.rx_speed ?? 0) }}</div>
               </td>
               <td class="px-4 py-3 text-xs text-slate-500 dark:text-slate-400">{{ dev.last_connect_time }}</td>
-              <td class="px-4 py-3"></td>
+              <td class="px-4 py-3">
+                <button
+                  v-if="dev.server_addr === null && dev !== localDevice(group)"
+                  class="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-blue-50 hover:text-blue-600 dark:hover:bg-blue-500/10 dark:hover:text-blue-400"
+                  title="编辑设备"
+                  @click="openEditDevice(dev)"
+                ><Pencil :size="15" /></button>
+              </td>
             </tr>
             </template>
           </template>
@@ -969,9 +1032,9 @@ async function executeDelete() {
       :open="showDeviceModal"
       :title="editingDevice ? '编辑设备' : '新增设备'"
       extra-wide
-      @close="showDeviceModal = false"
+      @close="!formSubmitting && (showDeviceModal = false)"
     >
-      <form class="space-y-4" @submit.prevent="submitDevice">
+      <form class="space-y-4" novalidate @submit.prevent="submitDevice">
         <div>
           <label class="mb-1.5 block text-sm font-medium text-slate-700 dark:text-slate-300">设备类型</label>
           <select v-model="deviceForm.client_type" :class="inputClass" :disabled="Boolean(editingDevice)" @change="changeClientType">
@@ -994,6 +1057,11 @@ async function executeDelete() {
           <label class="mb-1.5 block text-sm font-medium text-slate-700 dark:text-slate-300">设备名称</label>
           <input v-model.trim="deviceForm.device_name" type="text" :class="inputClass" maxlength="128" required />
         </div>
+        <label v-if="editingDevice" class="block text-sm font-medium text-slate-700 dark:text-slate-300">
+          设备标签
+          <textarea v-model="tagText" :class="inputClass" class="mt-1.5 block" rows="3" aria-describedby="device-tags-help" />
+          <span id="device-tags-help" class="mt-1.5 block text-xs font-normal text-slate-500 dark:text-slate-400">每行一个标签，留空可清除。</span>
+        </label>
         <section v-if="isManagedClient(deviceForm.client_type)" class="space-y-4 rounded-xl border border-blue-100 bg-blue-50/40 p-4 dark:border-blue-500/20 dark:bg-blue-500/5">
           <div>
             <h4 class="text-sm font-semibold text-slate-800 dark:text-slate-100">{{ deviceForm.client_type === 'REMOTE_DESKTOP' ? '远程桌面客户端配置' : 'VNT 客户端配置' }}</h4>
@@ -1106,10 +1174,10 @@ async function executeDelete() {
           </p>
         </div>
         <div class="flex justify-end gap-3 pt-2">
-          <button type="button" class="rounded-lg px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-700" @click="showDeviceModal = false">
+          <button type="button" class="rounded-lg px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-700" :disabled="formSubmitting" @click="showDeviceModal = false">
             取消
           </button>
-          <button type="submit" :disabled="formSubmitting" class="flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60">
+          <button type="submit" :disabled="formSubmitting || loadingDeviceConfig" class="flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60">
             <LoaderCircle v-if="formSubmitting" :size="14" class="animate-spin" />
             {{ formSubmitting ? '提交中...' : '确定' }}
           </button>

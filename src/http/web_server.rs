@@ -2187,13 +2187,91 @@ struct DeviceQueryParams {
     code: String,
 }
 
+#[derive(Serialize)]
+struct TaggedDeviceInfo {
+    #[serde(flatten)]
+    device: DeviceInfoVO,
+    tags: Vec<String>,
+}
+
 async fn list_devices(
     State(state): State<AppState>,
     Query(params): Query<DeviceQueryParams>,
-) -> ApiResponse<Vec<DeviceInfoVO>> {
-    match state.control_service.get_device_info(&params.code).await {
-        Some(devices) => ApiResponse::ok(devices),
-        None => ApiResponse::err(format!("Network code '{}' not found", params.code)),
+) -> ApiResponse<Vec<TaggedDeviceInfo>> {
+    let Some(devices) = state.control_service.get_device_info(&params.code).await else {
+        return ApiResponse::err(format!("Network code '{}' not found", params.code));
+    };
+    let ids: Vec<_> = devices
+        .iter()
+        .filter(|device| device.status != "Remote")
+        .map(|device| device.device_id.as_str())
+        .collect();
+    let tags = match db::load_device_tags(&ids).await {
+        Ok(tags) => tags,
+        Err(error) => {
+            log::error!("Failed to load device tags: {error:#}");
+            return ApiResponse::err("读取设备标签失败");
+        }
+    };
+    ApiResponse::ok(
+        devices
+            .into_iter()
+            .map(|device| TaggedDeviceInfo {
+                tags: if device.status == "Remote" {
+                    Vec::new()
+                } else {
+                    tags.get(&device.device_id).cloned().unwrap_or_default()
+                },
+                device,
+            })
+            .collect(),
+    )
+}
+
+#[derive(Deserialize)]
+struct DeviceTagsRequest {
+    tags: Vec<String>,
+}
+
+async fn update_device_tags(
+    State(state): State<AppState>,
+    Path((network_code, device_id)): Path<(String, String)>,
+    Json(body): Json<DeviceTagsRequest>,
+) -> ApiResponse<Vec<String>> {
+    let mut tags = Vec::new();
+    for tag in body.tags {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            continue;
+        }
+        if tag.chars().count() > 64 || tag.chars().any(char::is_control) {
+            return ApiResponse::err("标签最多 64 个字符，且不能包含控制字符");
+        }
+        if !tags.iter().any(|existing| existing == tag) {
+            tags.push(tag.to_owned());
+        }
+        if tags.len() > 32 {
+            return ApiResponse::err("单台设备最多支持 32 个标签");
+        }
+    }
+    match state
+        .control_service
+        .get_device_record(&network_code, &device_id)
+        .await
+    {
+        Ok(Some(_)) => {}
+        Ok(None) => return ApiResponse::err("设备不存在"),
+        Err(error) => {
+            log::error!("Failed to look up device for tag update: {error:#}");
+            return ApiResponse::err("读取设备失败");
+        }
+    }
+    match db::set_device_tags(&device_id, &tags).await {
+        Ok(()) => ApiResponse::ok(tags),
+        Err(error) => {
+            log::error!("Failed to save device tags: {error:#}");
+            ApiResponse::err("保存设备标签失败")
+        }
     }
 }
 
@@ -2862,6 +2940,10 @@ fn build_app(app_state: AppState) -> Router {
         .route("/devices", post(create_device))
         .route("/devices", delete(delete_device))
         .route("/devices/{device_id}", put(update_device))
+        .route(
+            "/networks/{network_code}/devices/{device_id}/tags",
+            put(update_device_tags),
+        )
         .route(
             "/networks/{network_code}/devices/{device_id}/client-config",
             get(get_managed_device_config).put(put_managed_device_config),

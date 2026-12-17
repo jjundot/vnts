@@ -51,6 +51,11 @@ export const networkApi = {
 }
 
 export const deviceApi = {
+  updateTags: (code: string, deviceId: string, tags: string[]) =>
+    request<string[]>(`/networks/${encodeURIComponent(code)}/devices/${encodeURIComponent(deviceId)}/tags`, {
+      method: 'PUT',
+      body: { tags },
+    }),
   add: (payload: CreateDevicePayload) =>
     request<boolean>('/devices', { method: 'POST', body: payload }),
   update: (deviceId: string, payload: UpdateDevicePayload) =>
