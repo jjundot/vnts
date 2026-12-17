@@ -608,7 +608,12 @@ impl ControlHandler {
                 let data = buf.freeze();
                 let forwarded = if let Some(manager) = self.control_service.get_peer_manager() {
                     manager
-                        .forward_with_best_route(&session.network_code, dest, data.clone())
+                        .forward_with_best_route(
+                            &session.network_code,
+                            dest,
+                            session.ip,
+                            data.clone(),
+                        )
                         .await
                 } else {
                     false
@@ -656,7 +661,12 @@ impl ControlHandler {
                 let forwarded = if let Some(peer_manager) = self.control_service.get_peer_manager()
                 {
                     peer_manager
-                        .forward_with_best_route(&session.network_code, dest, data.clone())
+                        .forward_with_best_route(
+                            &session.network_code,
+                            dest,
+                            session.ip,
+                            data.clone(),
+                        )
                         .await
                 } else {
                     false
@@ -703,7 +713,12 @@ impl ControlHandler {
                 let forwarded = if let Some(peer_manager) = self.control_service.get_peer_manager()
                 {
                     peer_manager
-                        .forward_with_best_route(&session.network_code, dest, data.clone())
+                        .forward_with_best_route(
+                            &session.network_code,
+                            dest,
+                            session.ip,
+                            data.clone(),
+                        )
                         .await
                 } else {
                     false
@@ -728,7 +743,7 @@ impl ControlHandler {
                     let data = buf.freeze();
 
                     let forwarded = peer_manager
-                        .forward_with_best_route(&network_code, dest, data.clone())
+                        .forward_with_best_route(&network_code, dest, session.ip, data.clone())
                         .await;
 
                     if !forwarded

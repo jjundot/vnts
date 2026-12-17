@@ -36,6 +36,12 @@ pub struct ConfigFile {
     pub server_quic_bind: Option<SocketAddr>,
     #[serde(default)]
     pub peer_transport: PeerTransportMode,
+    #[serde(
+        default,
+        alias = "peer_relay_source_allowlist",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub peer_relay_allowlist: Vec<PeerRelayRule>,
     #[serde(default)]
     pub peer_servers: Vec<String>,
     pub server_token: Option<String>,
@@ -45,6 +51,35 @@ pub struct ConfigFile {
     pub client_access: ClientAccessConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) port_mappings: Vec<crate::server::reverse_proxy::MappingRule>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(from = "PeerRelayRuleInput")]
+pub struct PeerRelayRule {
+    pub source: Ipv4Net,
+    pub destination: Ipv4Net,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PeerRelayRuleInput {
+    Pair {
+        source: Ipv4Net,
+        destination: Ipv4Net,
+    },
+    Source(Ipv4Net),
+}
+
+impl From<PeerRelayRuleInput> for PeerRelayRule {
+    fn from(input: PeerRelayRuleInput) -> Self {
+        match input {
+            PeerRelayRuleInput::Pair { source, destination } => Self { source, destination },
+            PeerRelayRuleInput::Source(source) => Self {
+                source,
+                destination: Ipv4Net::default(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
@@ -243,6 +278,7 @@ impl Default for ConfigFile {
             persistence: true,
             server_quic_bind: None,
             peer_transport: PeerTransportMode::Quic,
+            peer_relay_allowlist: Vec::new(),
             peer_servers: vec![],
             server_token: None,
             ikev2: None,
@@ -767,6 +803,8 @@ key = "key.pem"
 # server_quic_bind = "[::]:29873"
 # 服务端互联传输协议：quic（默认，内置QUIC/TLS加密）、udp（裸UDP）或 tcp（裸TCP，适合经本机 sing-box Hy2 有序流转发）
 # peer_transport = "quic"
+# 发往其他服务器的中继包源和目标 IPv4 CIDR 白名单，省略或空列表表示全通
+# peer_relay_allowlist = [{ source = "10.26.0.10/32", destination = "10.26.0.0/24" }]
 # 其他服务器地址列表
 # peer_servers = ["server1.example.com:29873", "192.168.1.100:29873"]
 # 服务器验证码，用于服务器之间的身份验证
@@ -808,6 +846,23 @@ mod tests {
         validate_network_pattern,
     };
     use std::collections::HashSet;
+
+    #[test]
+    fn relay_allowlist_parses_pairs_and_legacy_source_entries() {
+        for (setting, destination) in [
+            (r#"peer_relay_allowlist = [{ source = "10.26.0.10/32", destination = "10.26.0.20/32" }]"#, "10.26.0.20/32"),
+            (r#"peer_relay_source_allowlist = ["10.26.0.10/32"]"#, "0.0.0.0/0"),
+        ] {
+            let config: ConfigFile = toml::from_str(&format!(
+                "network = \"10.26.0.0/24\"\nlease_duration = 86400\n{setting}"
+            )).unwrap();
+            let [rule] = config.peer_relay_allowlist.as_slice() else {
+                panic!("expected one relay rule");
+            };
+            assert_eq!(rule.source.to_string(), "10.26.0.10/32");
+            assert_eq!(rule.destination.to_string(), destination);
+        }
+    }
 
     #[test]
     fn client_access_requires_a_supported_host_and_nonzero_port() {

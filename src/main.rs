@@ -2,7 +2,7 @@ pub mod connection_id;
 use crate::server::TurnConfig;
 use crate::server::control_server::service::{ControlService, NetworkWhitelist};
 use crate::server::peer_server::PeerServerManager;
-use crate::utils::config::{ConfigFile, PeerTransportMode};
+use crate::utils::config::{ConfigFile, PeerRelayRule, PeerTransportMode};
 use clap::Parser;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -68,6 +68,7 @@ async fn main() -> anyhow::Result<()> {
         persistence: conf.persistence,
         server_quic_bind: conf.server_quic_bind,
         peer_transport: conf.peer_transport,
+        peer_relay_allowlist: conf.peer_relay_allowlist.clone(),
         peer_servers: conf.peer_servers.clone(),
         server_token: conf.server_token.clone(),
         cert: conf.cert.clone(),
@@ -153,6 +154,7 @@ struct PeerConf {
     persistence: bool,
     server_quic_bind: Option<std::net::SocketAddr>,
     peer_transport: PeerTransportMode,
+    peer_relay_allowlist: Vec<PeerRelayRule>,
     peer_servers: Vec<String>,
     server_token: Option<String>,
     cert: Option<PathBuf>,
@@ -166,11 +168,14 @@ async fn init_peer_manager(conf: &PeerConf, control_service: &ControlService) {
         .unwrap_or_else(|| "default_token".to_string());
     let network_state_provider = control_service.get_network_state_provider().clone();
 
-    let peer_manager = Arc::new(PeerServerManager::new_with_transport(
-        server_token,
-        network_state_provider,
-        conf.peer_transport,
-    ));
+    let peer_manager = Arc::new(
+        PeerServerManager::new_with_transport(
+            server_token,
+            network_state_provider,
+            conf.peer_transport,
+        )
+        .with_relay_allowlist(conf.peer_relay_allowlist.clone()),
+    );
     control_service.set_peer_manager(peer_manager.clone());
 
     if let Some(server_quic_bind) = conf.server_quic_bind {

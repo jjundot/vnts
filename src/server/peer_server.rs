@@ -1,9 +1,10 @@
 use crate::protocol::ProtoToBytesMut;
 use crate::protocol::control_message::NodeSubnetRoutes;
+use crate::protocol::ip_packet_protocol::{MsgType, NetPacket};
 use crate::protocol::server_message::{Payload, *};
 use crate::server::control_server::db::{self, PeerServerRecord, PeerServerSource};
 use crate::server::network_state_provider::NetworkStateProvider;
-use crate::utils::config::PeerTransportMode;
+use crate::utils::config::{PeerRelayRule, PeerTransportMode};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -519,6 +520,7 @@ impl IpRouteInfo {
 pub struct PeerServerManager {
     token_hash: String,
     transport_mode: PeerTransportMode,
+    relay_allowlist: Vec<PeerRelayRule>,
     network_state_provider: NetworkStateProvider,
     peer_servers: Arc<parking_lot::RwLock<Vec<Arc<PeerServerInfo>>>>,
     // network_code -> (ip -> 路由列表)，按延迟排序取 top N
@@ -563,11 +565,49 @@ impl PeerServerManager {
         Self {
             token_hash,
             transport_mode,
+            relay_allowlist: Vec::new(),
             network_state_provider,
             peer_servers: Arc::new(parking_lot::RwLock::new(Vec::new())),
             ip_to_routes: Arc::new(DashMap::new()),
             outbound_tasks: Arc::new(DashMap::new()),
         }
+    }
+
+    pub fn with_relay_allowlist(mut self, allowlist: Vec<PeerRelayRule>) -> Self {
+        self.relay_allowlist = allowlist;
+        self
+    }
+
+    fn allows_relay(&self, data: &[u8], session_ip: Ipv4Addr) -> bool {
+        if self.relay_allowlist.is_empty() {
+            return true;
+        }
+        let Ok(packet) = NetPacket::new(data) else {
+            return false;
+        };
+        if Ipv4Addr::from(packet.src_id()) != session_ip {
+            return false;
+        }
+        let (source, destination) = match packet.msg_type() {
+            Ok(MsgType::Ikev2Relay | MsgType::WireGuardRelay) => {
+                let Some(ipv4) = pnet_packet::ipv4::Ipv4Packet::new(packet.payload()) else {
+                    return false;
+                };
+                if ipv4.get_version() != 4
+                    || usize::from(ipv4.get_header_length()) * 4
+                        < pnet_packet::ipv4::Ipv4Packet::minimum_packet_size()
+                    || usize::from(ipv4.get_total_length()) != packet.payload().len()
+                {
+                    return false;
+                }
+                (ipv4.get_source(), ipv4.get_destination())
+            }
+            Ok(_) => (session_ip, Ipv4Addr::from(packet.dest_id())),
+            Err(_) => return false,
+        };
+        self.relay_allowlist
+            .iter()
+            .any(|rule| rule.source.contains(&source) && rule.destination.contains(&destination))
     }
 
     pub async fn start_udp_server(self: Arc<Self>, bind_addr: SocketAddr) -> Result<()> {
@@ -2296,7 +2336,7 @@ impl PeerServerManager {
     }
 
     /// 转发到指定 peer：UDP 模式直接发送原始 UDP（超长自动分片）；QUIC 模式走 datagram + 超长回退 stream
-    pub async fn forward_to_peer(
+    async fn forward_to_peer(
         &self,
         peer_info: &Arc<PeerServerInfo>,
         network_code: String,
@@ -2396,8 +2436,12 @@ impl PeerServerManager {
         &self,
         network_code: &str,
         target_ip: Ipv4Addr,
+        session_ip: Ipv4Addr,
         data: Bytes,
     ) -> bool {
+        if !self.allows_relay(&data, session_ip) {
+            return false;
+        }
         let local_has_client =
             if let Some(state) = self.network_state_provider.get_network_state(network_code) {
                 state.sender_map().contains_key(&target_ip)
@@ -2516,6 +2560,7 @@ impl Clone for PeerServerManager {
         Self {
             token_hash: self.token_hash.clone(),
             transport_mode: self.transport_mode,
+            relay_allowlist: self.relay_allowlist.clone(),
             network_state_provider: self.network_state_provider.clone(),
             peer_servers: self.peer_servers.clone(),
             ip_to_routes: self.ip_to_routes.clone(),
@@ -2599,6 +2644,59 @@ mod tests {
             "test-token".to_string(),
             NetworkStateProvider::new(Arc::new(DashMap::new())),
         )
+    }
+
+    #[test]
+    fn relay_allowlist_checks_source_and_destination_in_the_same_rule() {
+        let client: Ipv4Addr = "10.26.0.10".parse().unwrap();
+        let other_client: Ipv4Addr = "10.26.0.11".parse().unwrap();
+        let mut data = vec![0; HEAD_LENGTH + 20];
+        let mut packet = NetPacket::new(&mut data).unwrap();
+        packet.set_src_id(client.into());
+        packet.set_dest_id(u32::from(Ipv4Addr::new(10, 26, 0, 20)));
+        packet.set_msg_type(MsgType::Turn);
+
+        let open = manager();
+        let filtered = manager()
+            .with_relay_allowlist(vec![
+                super::PeerRelayRule {
+                    source: "10.26.0.10/32".parse().unwrap(),
+                    destination: "10.26.0.20/32".parse().unwrap(),
+                },
+                super::PeerRelayRule {
+                    source: "192.168.10.0/24".parse().unwrap(),
+                    destination: "192.168.20.0/24".parse().unwrap(),
+                },
+            ])
+            .clone();
+        assert!(open.allows_relay(&data, other_client));
+        assert!(filtered.allows_relay(&data, client));
+        assert!(!filtered.allows_relay(&data, other_client));
+
+        let mut packet = NetPacket::new(&mut data).unwrap();
+        packet.set_dest_id(u32::from(Ipv4Addr::new(192, 168, 20, 42)));
+        assert!(!filtered.allows_relay(&data, client));
+
+        let mut packet = NetPacket::new(&mut data).unwrap();
+        packet.set_src_id(other_client.into());
+        assert!(!filtered.allows_relay(&data, other_client));
+
+        for kind in [MsgType::Ikev2Relay, MsgType::WireGuardRelay] {
+            let mut packet = NetPacket::new(&mut data).unwrap();
+            packet.set_msg_type(kind);
+            let mut ipv4 = pnet_packet::ipv4::MutableIpv4Packet::new(packet.payload_mut()).unwrap();
+            ipv4.set_version(4);
+            ipv4.set_header_length(5);
+            ipv4.set_total_length(20);
+            ipv4.set_source("192.168.10.42".parse().unwrap());
+            ipv4.set_destination("192.168.20.42".parse().unwrap());
+            assert!(filtered.allows_relay(&data, other_client));
+
+            let mut packet = NetPacket::new(&mut data).unwrap();
+            let mut ipv4 = pnet_packet::ipv4::MutableIpv4Packet::new(packet.payload_mut()).unwrap();
+            ipv4.set_destination("10.26.0.20".parse().unwrap());
+            assert!(!filtered.allows_relay(&data, other_client));
+        }
     }
 
     #[test]
