@@ -63,10 +63,6 @@ jobs:
             OS: ubuntu-latest
           - TARGET: arm-unknown-linux-musleabi
             OS: ubuntu-latest
-          - TARGET: x86_64-apple-darwin
-            OS: macos-latest
-          - TARGET: aarch64-apple-darwin
-            OS: macos-latest
           - TARGET: i686-pc-windows-msvc
             OS: windows-latest
           - TARGET: x86_64-pc-windows-msvc
@@ -105,9 +101,6 @@ jobs:
             ~/.cargo/registry
             ./target
           key: build-cargo-registry-${{matrix.TARGET}}
-      - name: Install Protobuf (MacOS)
-        if: runner.os == 'macOS'
-        run: brew install protobuf
       - name: Install Protobuf (Windows)
         if: runner.os == 'Windows'
         run: choco install protoc
@@ -233,10 +226,6 @@ jobs:
           rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"]    
           [target.i686-pc-windows-msvc]
           rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"]      
-          [target.x86_64-apple-darwin]
-          rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"] 
-          [target.aarch64-apple-darwin]
-          rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"]     
           [target.i686-unknown-linux-musl]
           rustflags = ["-C", "target-feature=+crt-static","-C", "strip=symbols"]    
           [target.i686-unknown-linux-gnu]
