@@ -30,7 +30,7 @@ const ANY_PEER_KEY = '__ANY_PEER__'
 
 const emit = defineEmits<{ state: [value: SettingsSectionState] }>()
 const rules = ref<PeerRelayRule[]>([])
-const options = ref<PeerRelayOptionsResponse>({ online_devices: {}, peer_servers: [] })
+const options = ref<PeerRelayOptionsResponse>({ devices: {}, peer_servers: [] })
 const networkCodes = ref<string[]>([])
 const viewMode = ref<ViewMode>('all')
 const saved = ref('')
@@ -52,6 +52,8 @@ const draft = ref<PeerRelayRule>({
   target_peers: [],
 })
 const draftError = ref('')
+const sourceSearch = ref('')
+const destSearch = ref('')
 
 const viewTabs: { id: ViewMode; label: string }[] = [
   { id: 'all', label: '全部规则' },
@@ -63,7 +65,7 @@ const viewTabs: { id: ViewMode; label: string }[] = [
 
 const availableNetworks = computed(() => {
   const set = new Set<string>(networkCodes.value)
-  for (const code of Object.keys(options.value.online_devices)) {
+  for (const code of Object.keys(options.value.devices)) {
     set.add(code)
   }
   for (const rule of rules.value) {
@@ -104,16 +106,24 @@ function normalizeRule(rule: PeerRelayRule): PeerRelayRule {
   }
 }
 
-function onlineDevicesFor(code: string): PeerRelayDeviceOption[] {
-  return options.value.online_devices[code] ?? []
+function devicesFor(code: string): PeerRelayDeviceOption[] {
+  return options.value.devices[code] ?? []
+}
+
+function isDeviceOnline(dev: PeerRelayDeviceOption | undefined): boolean {
+  return Boolean(dev && (dev.local_online || dev.remote_peers.length > 0))
+}
+
+function onlineCountFor(code: string): number {
+  return devicesFor(code).filter(isDeviceOnline).length
 }
 
 function findDevice(code: string, deviceId: string): PeerRelayDeviceOption | undefined {
-  return onlineDevicesFor(code).find(d => d.device_id === deviceId)
+  return devicesFor(code).find(d => d.device_id === deviceId)
 }
 
 function findDeviceAnywhere(deviceId: string): PeerRelayDeviceOption | undefined {
-  for (const list of Object.values(options.value.online_devices)) {
+  for (const list of Object.values(options.value.devices)) {
     const found = list.find(d => d.device_id === deviceId)
     if (found) return found
   }
@@ -137,7 +147,7 @@ function formatDeviceChip(code: string, deviceId: string): { label: string; addr
   return {
     label: formatDeviceName(dev, deviceId),
     addr: formatDeviceAddr(dev),
-    online: Boolean(dev),
+    online: isDeviceOnline(dev),
   }
 }
 
@@ -159,7 +169,7 @@ const groupedViews = computed<RuleGroup[]>(() => {
       .map(([code, items]) => ({
         key: code,
         title: code,
-        subtitle: `在线设备 ${onlineDevicesFor(code).length} 台`,
+        subtitle: `设备 ${devicesFor(code).length} 台（${onlineCountFor(code)} 在线）`,
         items,
       }))
   }
@@ -203,7 +213,7 @@ const groupedViews = computed<RuleGroup[]>(() => {
           key,
           title: formatDeviceName(dev, key),
           subtitle: addr ? `${addr} · ${key}` : key,
-          badge: dev ? (dev.local_online ? '本机在线' : '远端在线') : '离线',
+          badge: dev ? (dev.local_online ? '本机在线' : dev.remote_peers.length ? '远端在线' : '离线') : '离线',
           items: entry.items,
         }
       })
@@ -250,9 +260,46 @@ const groupedViews = computed<RuleGroup[]>(() => {
     })
 })
 
+function isSubsequence(needle: string, haystack: string): boolean {
+  let i = 0
+  for (let j = 0; j < haystack.length && i < needle.length; j++) {
+    if (haystack[j] === needle[i]) i++
+  }
+  return i === needle.length
+}
+
+function matchesDeviceQuery(dev: PeerRelayDeviceOption, rawQuery: string): boolean {
+  const query = rawQuery.trim().toLowerCase()
+  if (!query) return true
+  const name = dev.device_name.toLowerCase()
+  const fields = [
+    name,
+    dev.device_id.toLowerCase(),
+    (dev.ip ?? '').toLowerCase(),
+    (dev.connection_id ?? '').toLowerCase(),
+    ...dev.remote_peers.map(p => p.toLowerCase()),
+  ]
+  const tokens = query.split(/\s+/).filter(Boolean)
+  return tokens.every(token => {
+    if (fields.some(field => field.includes(token))) return true
+    if (/[^0-9.]/.test(token) && isSubsequence(token, name)) return true
+    return false
+  })
+}
+
+const filteredSourceDevices = computed(() =>
+  devicesFor(draft.value.network_code).filter(dev => matchesDeviceQuery(dev, sourceSearch.value)),
+)
+
+const filteredDestDevices = computed(() =>
+  devicesFor(draft.value.network_code).filter(dev => matchesDeviceQuery(dev, destSearch.value)),
+)
+
 function openCreateModal() {
   editingIndex.value = null
   draftError.value = ''
+  sourceSearch.value = ''
+  destSearch.value = ''
   const defaultNet = availableNetworks.value[0] ?? ''
   draft.value = {
     network_code: defaultNet,
@@ -271,6 +318,8 @@ function openEditModal(index: number) {
   if (!target) return
   editingIndex.value = index
   draftError.value = ''
+  sourceSearch.value = ''
+  destSearch.value = ''
   draft.value = {
     network_code: target.network_code,
     source_any: target.source_any,
@@ -288,6 +337,8 @@ function onDraftNetworkChange(newCode: string) {
   draft.value.network_code = newCode
   draft.value.source_device_ids = []
   draft.value.destination_device_ids = []
+  sourceSearch.value = ''
+  destSearch.value = ''
   draftError.value = ''
 }
 
@@ -766,7 +817,7 @@ onMounted(load)
           >
             <option value="" disabled>{{ availableNetworks.length ? '请选择所在网络' : '暂无可选网络' }}</option>
             <option v-for="code in availableNetworks" :key="code" :value="code">
-              {{ code }}（{{ onlineDevicesFor(code).length }} 在线）
+              {{ code }}（{{ devicesFor(code).length }} 台设备，{{ onlineCountFor(code) }} 在线）
             </option>
           </select>
         </div>
@@ -811,15 +862,39 @@ onMounted(load)
                 </span>
               </div>
 
-              <div class="mt-2.5 max-h-44 space-y-1 overflow-y-auto pr-1">
+              <div class="relative mt-2">
+                <input
+                  v-model="sourceSearch"
+                  type="text"
+                  placeholder="搜索名称、IP 或设备 ID…"
+                  class="w-full rounded-md border border-slate-300 bg-transparent py-1.5 pl-2.5 pr-7 text-xs placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-slate-600"
+                />
+                <button
+                  v-if="sourceSearch"
+                  type="button"
+                  aria-label="清空源设备搜索"
+                  class="absolute right-1.5 top-1/2 -translate-y-1/2 rounded px-1 text-xs text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  @click="sourceSearch = ''"
+                >
+                  ×
+                </button>
+              </div>
+
+              <div class="mt-2 max-h-44 space-y-1 overflow-y-auto pr-1">
                 <p
-                  v-if="onlineDevicesFor(draft.network_code).length === 0"
+                  v-if="devicesFor(draft.network_code).length === 0"
                   class="rounded border border-dashed border-slate-200 px-2.5 py-3 text-center text-xs text-slate-400 dark:border-slate-700"
                 >
-                  当前无在线设备
+                  当前无可选设备
+                </p>
+                <p
+                  v-else-if="filteredSourceDevices.length === 0"
+                  class="rounded border border-dashed border-slate-200 px-2.5 py-3 text-center text-xs text-slate-400 dark:border-slate-700"
+                >
+                  未找到匹配「{{ sourceSearch.trim() }}」的设备
                 </p>
                 <label
-                  v-for="dev in onlineDevicesFor(draft.network_code)"
+                  v-for="dev in filteredSourceDevices"
                   :key="dev.device_id"
                   class="flex cursor-pointer items-start gap-2 rounded-md border px-2.5 py-1.5 text-xs transition"
                   :class="draft.source_device_ids.includes(dev.device_id)
@@ -842,6 +917,9 @@ onMounted(load)
                       </span>
                       <span v-if="dev.remote_peers.length" class="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:bg-sky-900/40 dark:text-sky-300">
                         远端在线
+                      </span>
+                      <span v-if="!dev.local_online && !dev.remote_peers.length" class="rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-700 dark:text-slate-300">
+                        离线
                       </span>
                     </span>
                     <span class="mt-0.5 block truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
@@ -891,15 +969,39 @@ onMounted(load)
                 </span>
               </div>
 
-              <div class="mt-2.5 max-h-44 space-y-1 overflow-y-auto pr-1">
+              <div class="relative mt-2">
+                <input
+                  v-model="destSearch"
+                  type="text"
+                  placeholder="搜索名称、IP 或设备 ID…"
+                  class="w-full rounded-md border border-slate-300 bg-transparent py-1.5 pl-2.5 pr-7 text-xs placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-slate-600"
+                />
+                <button
+                  v-if="destSearch"
+                  type="button"
+                  aria-label="清空目标设备搜索"
+                  class="absolute right-1.5 top-1/2 -translate-y-1/2 rounded px-1 text-xs text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  @click="destSearch = ''"
+                >
+                  ×
+                </button>
+              </div>
+
+              <div class="mt-2 max-h-44 space-y-1 overflow-y-auto pr-1">
                 <p
-                  v-if="onlineDevicesFor(draft.network_code).length === 0"
+                  v-if="devicesFor(draft.network_code).length === 0"
                   class="rounded border border-dashed border-slate-200 px-2.5 py-3 text-center text-xs text-slate-400 dark:border-slate-700"
                 >
-                  当前无在线设备
+                  当前无可选设备
+                </p>
+                <p
+                  v-else-if="filteredDestDevices.length === 0"
+                  class="rounded border border-dashed border-slate-200 px-2.5 py-3 text-center text-xs text-slate-400 dark:border-slate-700"
+                >
+                  未找到匹配「{{ destSearch.trim() }}」的设备
                 </p>
                 <label
-                  v-for="dev in onlineDevicesFor(draft.network_code)"
+                  v-for="dev in filteredDestDevices"
                   :key="dev.device_id"
                   class="flex cursor-pointer items-start gap-2 rounded-md border px-2.5 py-1.5 text-xs transition"
                   :class="draft.destination_device_ids.includes(dev.device_id)
@@ -922,6 +1024,9 @@ onMounted(load)
                       </span>
                       <span v-if="dev.remote_peers.length" class="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:bg-sky-900/40 dark:text-sky-300">
                         远端在线
+                      </span>
+                      <span v-if="!dev.local_online && !dev.remote_peers.length" class="rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-700 dark:text-slate-300">
+                        离线
                       </span>
                     </span>
                     <span class="mt-0.5 block truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">

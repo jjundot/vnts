@@ -280,11 +280,11 @@ struct PeerRelayPeerOption {
 
 #[derive(Serialize)]
 struct PeerRelayOptionsResponse {
-    online_devices: std::collections::BTreeMap<String, Vec<PeerRelayDeviceOption>>,
+    devices: std::collections::BTreeMap<String, Vec<PeerRelayDeviceOption>>,
     peer_servers: Vec<PeerRelayPeerOption>,
 }
 
-fn collect_peer_relay_options(
+async fn collect_peer_relay_options(
     control_service: &ControlService,
     manager: &crate::server::peer_server::PeerServerManager,
 ) -> PeerRelayOptionsResponse {
@@ -296,13 +296,13 @@ fn collect_peer_relay_options(
         codes.insert(code);
     }
 
-    let mut online_devices = std::collections::BTreeMap::new();
+    let mut devices = std::collections::BTreeMap::new();
     for network_code in codes {
         let mut by_id = std::collections::BTreeMap::<String, PeerRelayDeviceOption>::new();
 
         if let Some(state) = control_service.get_network_state(&network_code) {
             for dev in state.get_device_infos() {
-                if dev.status != "Online" || dev.device_id.trim().is_empty() {
+                if dev.device_id.trim().is_empty() {
                     continue;
                 }
                 let is_rd = dev.client_type == ClientType::RemoteDesktop;
@@ -333,7 +333,37 @@ fn collect_peer_relay_options(
                         ip,
                         connection_id,
                         client_type: dev.client_type,
-                        local_online: true,
+                        local_online: dev.status == "Online",
+                        remote_peers: Vec::new(),
+                    },
+                );
+            }
+        } else if let Ok(records) = db::load_all_devices(&network_code).await {
+            for r in records {
+                if r.device_id.trim().is_empty() {
+                    continue;
+                }
+                let is_rd = r.client_type == ClientType::RemoteDesktop;
+                let parsed_ip = r.ip.as_ref().and_then(|s| s.parse::<Ipv4Addr>().ok());
+                let connection_id = if is_rd {
+                    parsed_ip
+                        .and_then(|ip| {
+                            crate::connection_id::ConnectionId::from_encoded(u32::from(ip)).ok()
+                        })
+                        .map(|id| id.to_string())
+                } else {
+                    None
+                };
+                let ip = if is_rd { None } else { r.ip };
+                by_id.insert(
+                    r.device_id.clone(),
+                    PeerRelayDeviceOption {
+                        device_id: r.device_id,
+                        device_name: r.device_name,
+                        ip,
+                        connection_id,
+                        client_type: r.client_type,
+                        local_online: false,
                         remote_peers: Vec::new(),
                     },
                 );
@@ -388,13 +418,15 @@ fn collect_peer_relay_options(
             dev.remote_peers.sort();
         }
         list.sort_by(|left, right| {
-            right
-                .local_online
-                .cmp(&left.local_online)
+            let left_online = left.local_online || !left.remote_peers.is_empty();
+            let right_online = right.local_online || !right.remote_peers.is_empty();
+            right_online
+                .cmp(&left_online)
+                .then_with(|| right.local_online.cmp(&left.local_online))
                 .then_with(|| left.device_name.cmp(&right.device_name))
                 .then_with(|| left.device_id.cmp(&right.device_id))
         });
-        online_devices.insert(network_code, list);
+        devices.insert(network_code, list);
     }
 
     let mut peers_by_addr = std::collections::BTreeMap::<String, PeerRelayPeerOption>::new();
@@ -433,17 +465,17 @@ fn collect_peer_relay_options(
     });
 
     PeerRelayOptionsResponse {
-        online_devices,
+        devices,
         peer_servers,
     }
 }
 
 async fn get_peer_relay_options(State(state): State<AppState>) -> Response {
     match state.control_service.get_peer_manager() {
-        Some(manager) => {
-            ApiResponse::ok(collect_peer_relay_options(&state.control_service, &manager))
-                .into_response()
-        }
+        Some(manager) => ApiResponse::ok(
+            collect_peer_relay_options(&state.control_service, &manager).await,
+        )
+        .into_response(),
         None => ApiResponse::<()>::err("服务器互联功能未启用").into_response(),
     }
 }
@@ -497,12 +529,12 @@ async fn put_peer_relay_allowlist(
         peers.extend(rule.target_peers.iter().cloned());
     }
 
-    let options = collect_peer_relay_options(&state.control_service, &manager);
-    let online_devices_by_net: std::collections::HashMap<
+    let options = collect_peer_relay_options(&state.control_service, &manager).await;
+    let known_devices_by_net: std::collections::HashMap<
         String,
         std::collections::HashSet<String>,
     > = options
-        .online_devices
+        .devices
         .into_iter()
         .map(|(code, list)| (code, list.into_iter().map(|d| d.device_id).collect()))
         .collect();
@@ -513,17 +545,17 @@ async fn put_peer_relay_allowlist(
         .collect();
 
     for rule in &rules {
-        let online_ids = online_devices_by_net.get(&rule.network_code);
+        let known_ids = known_devices_by_net.get(&rule.network_code);
         let existing_ids = existing_devices_by_net.get(&rule.network_code);
         let existing_peers = existing_peers_by_net.get(&rule.network_code);
 
         if !rule.source_any {
             for device_id in &rule.source_device_ids {
-                let is_online = online_ids.is_some_and(|set| set.contains(device_id));
+                let is_known = known_ids.is_some_and(|set| set.contains(device_id));
                 let was_saved = existing_ids.is_some_and(|set| set.contains(device_id));
-                if !is_online && !was_saved {
+                if !is_known && !was_saved {
                     return ApiResponse::<()>::err(format!(
-                        "源设备「{device_id}」当前不在线，仅允许选择在线设备"
+                        "源设备「{device_id}」不存在，请从设备列表中选择"
                     ))
                     .into_response();
                 }
@@ -531,11 +563,11 @@ async fn put_peer_relay_allowlist(
         }
         if !rule.destination_any {
             for device_id in &rule.destination_device_ids {
-                let is_online = online_ids.is_some_and(|set| set.contains(device_id));
+                let is_known = known_ids.is_some_and(|set| set.contains(device_id));
                 let was_saved = existing_ids.is_some_and(|set| set.contains(device_id));
-                if !is_online && !was_saved {
+                if !is_known && !was_saved {
                     return ApiResponse::<()>::err(format!(
-                        "目标设备「{device_id}」当前不在线，仅允许选择在线设备"
+                        "目标设备「{device_id}」不存在，请从设备列表中选择"
                     ))
                     .into_response();
                 }
@@ -4282,7 +4314,7 @@ persistent_keepalive = 25
         .unwrap();
         let authorization = format!("Bearer {token}");
 
-        // Options should include online-dev and exclude offline-dev
+        // Options should include both online-dev (first) and offline-dev
         let options_resp = app
             .clone()
             .oneshot(
@@ -4301,13 +4333,16 @@ persistent_keepalive = 25
                 .unwrap(),
         )
         .unwrap();
-        let office_devices = options_json["data"]["online_devices"]["office"]
+        let office_devices = options_json["data"]["devices"]["office"]
             .as_array()
             .unwrap();
-        assert_eq!(office_devices.len(), 1);
+        assert_eq!(office_devices.len(), 2);
         assert_eq!(office_devices[0]["device_id"], "online-dev");
+        assert_eq!(office_devices[0]["local_online"], true);
+        assert_eq!(office_devices[1]["device_id"], "offline-dev");
+        assert_eq!(office_devices[1]["local_online"], false);
 
-        // Reject newly selecting an offline device
+        // Reject unknown device ID
         let reject_resp = app
             .clone()
             .oneshot(
@@ -4317,7 +4352,7 @@ persistent_keepalive = 25
                     .header(header::AUTHORIZATION, &authorization)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"[{"network_code":"office","source_any":false,"source_device_ids":["offline-dev"],"destination_any":true,"destination_device_ids":[],"target_peer_any":true,"target_peers":[]}]"#,
+                        r#"[{"network_code":"office","source_any":false,"source_device_ids":["non-existent-dev"],"destination_any":true,"destination_device_ids":[],"target_peer_any":true,"target_peers":[]}]"#,
                     ))
                     .unwrap(),
             )
@@ -4331,7 +4366,7 @@ persistent_keepalive = 25
         .unwrap();
         assert_ne!(reject_json["code"], 200);
 
-        // Accept online device + destination_any + target_peer_any
+        // Accept both online and offline devices + destination_any + target_peer_any
         let ok_resp = app
             .clone()
             .oneshot(
@@ -4341,7 +4376,7 @@ persistent_keepalive = 25
                     .header(header::AUTHORIZATION, &authorization)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"[{"network_code":"office","source_any":false,"source_device_ids":["online-dev"],"destination_any":true,"destination_device_ids":[],"target_peer_any":true,"target_peers":[]}]"#,
+                        r#"[{"network_code":"office","source_any":false,"source_device_ids":["online-dev","offline-dev"],"destination_any":true,"destination_device_ids":[],"target_peer_any":true,"target_peers":[]}]"#,
                     ))
                     .unwrap(),
             )
@@ -4355,7 +4390,7 @@ persistent_keepalive = 25
         assert_eq!(peer_manager.relay_allowlist().len(), 1);
         assert_eq!(
             peer_manager.relay_allowlist()[0].source_device_ids,
-            vec!["online-dev"]
+            vec!["online-dev", "offline-dev"]
         );
     }
 }

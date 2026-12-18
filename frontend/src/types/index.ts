@@ -249,7 +249,7 @@ export interface PeerRelayPeerOption {
 }
 
 export interface PeerRelayOptionsResponse {
-  online_devices: Record<string, PeerRelayDeviceOption[]>
+  devices: Record<string, PeerRelayDeviceOption[]>
   peer_servers: PeerRelayPeerOption[]
 }
 
