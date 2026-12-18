@@ -259,6 +259,52 @@ async fn update_source_ip_whitelist(
     }
 }
 
+async fn get_peer_relay_allowlist(State(state): State<AppState>) -> Response {
+    match state.control_service.get_peer_manager() {
+        Some(manager) => ApiResponse::ok(manager.relay_allowlist()).into_response(),
+        None => ApiResponse::<()>::err("服务器互联功能未启用").into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PeerRelayRuleInput {
+    source: ipnet::Ipv4Net,
+    destination: ipnet::Ipv4Net,
+}
+
+async fn put_peer_relay_allowlist(
+    State(state): State<AppState>,
+    body: Result<Json<Vec<PeerRelayRuleInput>>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Some(manager) = state.control_service.get_peer_manager() else {
+        return ApiResponse::<()>::err("服务器互联功能未启用").into_response();
+    };
+    let Ok(Json(body)) = body else {
+        return ApiResponse::<()>::err("源和目标均须填写有效的 IPv4 CIDR，例如 10.26.0.10/32")
+            .into_response();
+    };
+    let rules: Vec<_> = body
+        .into_iter()
+        .map(|rule| crate::utils::config::PeerRelayRule {
+            source: rule.source.trunc(),
+            destination: rule.destination.trunc(),
+        })
+        .collect();
+    let guard = state.config_update_lock.lock_owned().await;
+    match tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        crate::utils::config::update_peer_relay_allowlist(&state.config_path, &rules)?;
+        manager.set_relay_allowlist(rules.clone());
+        Ok::<_, anyhow::Error>(rules)
+    })
+    .await
+    {
+        Ok(Ok(rules)) => ApiResponse::ok(rules).into_response(),
+        Ok(Err(error)) => ApiResponse::<()>::err(format!("保存配置失败: {error}")).into_response(),
+        Err(error) => ApiResponse::<()>::err(format!("保存配置任务失败: {error}")).into_response(),
+    }
+}
+
 #[derive(Serialize)]
 struct IpGeoSettingsResponse {
     config: crate::utils::ip_geo::IpGeoConfig,
@@ -2962,6 +3008,10 @@ fn build_app(app_state: AppState) -> Router {
         .route(
             "/settings/network-whitelist",
             get(get_network_whitelist).put(update_network_whitelist),
+        )
+        .route(
+            "/settings/peer-relay-allowlist",
+            get(get_peer_relay_allowlist).put(put_peer_relay_allowlist),
         )
         .route(
             "/settings/source-ip-whitelist",

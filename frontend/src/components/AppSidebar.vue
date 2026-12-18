@@ -10,6 +10,7 @@ const route = useRoute()
 const settingsActive = computed(() => route.name === 'settings')
 const activeSettingsSection = computed(() =>
   route.query.section === 'source-ip-whitelist' ||
+  route.query.section === 'peer-relay-allowlist' ||
   route.query.section === 'client-access' ||
   route.query.section === 'ikev2' ||
   route.query.section === 'wireguard'
@@ -79,6 +80,15 @@ const activeSettingsSection = computed(() =>
               <Globe :size="15" class="shrink-0" />
               <span class="min-w-0 flex-1 truncate">源 IP 白名单</span>
               <span v-if="sectionStates['source-ip-whitelist'].dirty" class="h-2 w-2 shrink-0 rounded-full bg-amber-500" title="有未保存修改"></span>
+            </RouterLink>
+            <RouterLink
+              :to="{ name: 'settings', query: { section: 'peer-relay-allowlist' } }"
+              class="settings-submenu-item"
+              :class="activeSettingsSection === 'peer-relay-allowlist' ? 'settings-submenu-active' : ''"
+            >
+              <Network :size="15" class="shrink-0" />
+              <span class="min-w-0 flex-1 truncate">跨 VNTS 中继</span>
+              <span v-if="sectionStates['peer-relay-allowlist'].dirty" class="h-2 w-2 shrink-0 rounded-full bg-amber-500" title="有未保存修改"></span>
             </RouterLink>
             <RouterLink
               :to="{ name: 'settings', query: { section: 'client-access' } }"

@@ -2,6 +2,7 @@ import { computed, reactive } from 'vue'
 
 export type SettingsSectionId =
   | 'access-control'
+  | 'peer-relay-allowlist'
   | 'source-ip-whitelist'
   | 'client-access'
   | 'ikev2'
@@ -22,6 +23,7 @@ const defaultState = (): SettingsSectionState => ({
 
 const sectionStates = reactive<Record<SettingsSectionId, SettingsSectionState>>({
   'access-control': defaultState(),
+  'peer-relay-allowlist': defaultState(),
   'source-ip-whitelist': defaultState(),
   'client-access': defaultState(),
   ikev2: defaultState(),

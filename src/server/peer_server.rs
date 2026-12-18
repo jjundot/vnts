@@ -520,7 +520,7 @@ impl IpRouteInfo {
 pub struct PeerServerManager {
     token_hash: String,
     transport_mode: PeerTransportMode,
-    relay_allowlist: Vec<PeerRelayRule>,
+    relay_allowlist: Arc<parking_lot::RwLock<Vec<PeerRelayRule>>>,
     network_state_provider: NetworkStateProvider,
     peer_servers: Arc<parking_lot::RwLock<Vec<Arc<PeerServerInfo>>>>,
     // network_code -> (ip -> 路由列表)，按延迟排序取 top N
@@ -565,7 +565,7 @@ impl PeerServerManager {
         Self {
             token_hash,
             transport_mode,
-            relay_allowlist: Vec::new(),
+            relay_allowlist: Arc::default(),
             network_state_provider,
             peer_servers: Arc::new(parking_lot::RwLock::new(Vec::new())),
             ip_to_routes: Arc::new(DashMap::new()),
@@ -573,13 +573,22 @@ impl PeerServerManager {
         }
     }
 
-    pub fn with_relay_allowlist(mut self, allowlist: Vec<PeerRelayRule>) -> Self {
-        self.relay_allowlist = allowlist;
+    pub fn with_relay_allowlist(self, allowlist: Vec<PeerRelayRule>) -> Self {
+        self.set_relay_allowlist(allowlist);
         self
     }
 
+    pub fn relay_allowlist(&self) -> Vec<PeerRelayRule> {
+        self.relay_allowlist.read().clone()
+    }
+
+    pub fn set_relay_allowlist(&self, rules: Vec<PeerRelayRule>) {
+        *self.relay_allowlist.write() = rules;
+    }
+
     fn allows_relay(&self, data: &[u8], session_ip: Ipv4Addr) -> bool {
-        if self.relay_allowlist.is_empty() {
+        let rules = self.relay_allowlist.read();
+        if rules.is_empty() {
             return true;
         }
         let Ok(packet) = NetPacket::new(data) else {
@@ -605,7 +614,7 @@ impl PeerServerManager {
             Ok(_) => (session_ip, Ipv4Addr::from(packet.dest_id())),
             Err(_) => return false,
         };
-        self.relay_allowlist
+        rules
             .iter()
             .any(|rule| rule.source.contains(&source) && rule.destination.contains(&destination))
     }
@@ -2697,6 +2706,8 @@ mod tests {
             ipv4.set_destination("10.26.0.20".parse().unwrap());
             assert!(!filtered.allows_relay(&data, other_client));
         }
+        filtered.clone().set_relay_allowlist(Vec::new());
+        assert!(filtered.allows_relay(&data, other_client));
     }
 
     #[test]

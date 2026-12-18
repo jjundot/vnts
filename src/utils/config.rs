@@ -501,6 +501,26 @@ pub fn update_white_list(
     persist_document(path, document.to_string())
 }
 
+pub fn update_peer_relay_allowlist(path: &Path, rules: &[PeerRelayRule]) -> anyhow::Result<()> {
+    let content = std::fs::read_to_string(path)?;
+    let mut document = content.parse::<DocumentMut>()?;
+    let array = rules
+        .iter()
+        .map(|rule| {
+            let mut row = toml_edit::InlineTable::new();
+            row.insert("source", Value::from(rule.source.trunc().to_string()));
+            row.insert(
+                "destination",
+                Value::from(rule.destination.trunc().to_string()),
+            );
+            Value::InlineTable(row)
+        })
+        .collect::<Array>();
+    document.remove("peer_relay_source_allowlist");
+    document["peer_relay_allowlist"] = Item::Value(Value::Array(array));
+    persist_document(path, document.to_string())
+}
+
 pub fn update_source_ip_whitelist(
     path: &Path,
     config: &crate::utils::ip_geo::SourceIpWhitelistConfig,
@@ -846,6 +866,39 @@ mod tests {
         validate_network_pattern,
     };
     use std::collections::HashSet;
+
+    #[test]
+    fn saving_relay_rules_replaces_legacy_key_and_keeps_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+network = "10.26.0.0/24"
+lease_duration = 86400
+peer_relay_source_allowlist = ["10.26.0.10/32"]
+"#,
+        )
+        .unwrap();
+        for expected in [
+            vec![super::PeerRelayRule {
+                source: "10.26.0.10/32".parse().unwrap(),
+                destination: "10.27.0.0/24".parse().unwrap(),
+            }],
+            vec![],
+        ] {
+            super::update_peer_relay_allowlist(&path, &expected).unwrap();
+            let content = std::fs::read_to_string(&path).unwrap();
+            assert!(!content.contains("peer_relay_source_allowlist"));
+            let loaded: ConfigFile = toml::from_str(&content).unwrap();
+            assert_eq!(loaded.lease_duration, 86400);
+            assert_eq!(loaded.peer_relay_allowlist.len(), expected.len());
+            for (actual, expected) in loaded.peer_relay_allowlist.iter().zip(expected) {
+                assert_eq!(actual.source, expected.source);
+                assert_eq!(actual.destination, expected.destination);
+            }
+        }
+    }
 
     #[test]
     fn relay_allowlist_parses_pairs_and_legacy_source_entries() {

@@ -221,6 +221,11 @@ export interface NetworkWhitelistSettings {
   network_patterns: string[]
 }
 
+export interface PeerRelayRule {
+  source: string
+  destination: string
+}
+
 export interface SourceIpWhitelistSettings {
   cidrs: string[]
   regions: string[]
