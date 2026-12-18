@@ -49,11 +49,79 @@ pub struct ConfigFile {
     pub(crate) port_mappings: Vec<crate::server::reverse_proxy::MappingRule>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PeerRelayRule {
     pub network_code: String,
-    pub source: Ipv4Net,
-    pub destination: Ipv4Net,
+    #[serde(default)]
+    pub source_any: bool,
+    #[serde(default)]
+    pub source_device_ids: Vec<String>,
+    #[serde(default)]
+    pub destination_any: bool,
+    #[serde(default)]
+    pub destination_device_ids: Vec<String>,
+    #[serde(default)]
+    pub target_peer_any: bool,
+    #[serde(default)]
+    pub target_peers: Vec<String>,
+}
+
+impl PeerRelayRule {
+    pub fn validate_and_normalize(&mut self) -> anyhow::Result<()> {
+        self.network_code = self.network_code.trim().to_string();
+        validate_network_code(&self.network_code)?;
+        self.source_device_ids = normalize_relay_selectors(
+            self.source_any,
+            std::mem::take(&mut self.source_device_ids),
+            "源设备",
+            "任意节点",
+        )?;
+        self.destination_device_ids = normalize_relay_selectors(
+            self.destination_any,
+            std::mem::take(&mut self.destination_device_ids),
+            "目标设备",
+            "任意节点",
+        )?;
+        self.target_peers = normalize_relay_selectors(
+            self.target_peer_any,
+            std::mem::take(&mut self.target_peers),
+            "目标 VNTS",
+            "任意 VNTS",
+        )?;
+        Ok(())
+    }
+
+    pub fn validate(&self) -> anyhow::Result<Self> {
+        let mut normalized = self.clone();
+        normalized.validate_and_normalize()?;
+        Ok(normalized)
+    }
+}
+
+fn normalize_relay_selectors(
+    allow_any: bool,
+    values: Vec<String>,
+    label: &str,
+    any_label: &str,
+) -> anyhow::Result<Vec<String>> {
+    if allow_any {
+        return Ok(Vec::new());
+    }
+    let mut normalized = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in values {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            anyhow::bail!("{label}包含无效项");
+        }
+        if seen.insert(trimmed.to_string()) {
+            normalized.push(trimmed.to_string());
+        }
+    }
+    if normalized.is_empty() {
+        anyhow::bail!("{label}须勾选「{any_label}」或至少选择一项");
+    }
+    Ok(normalized)
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
@@ -298,6 +366,9 @@ impl ConfigFile {
         for pattern in &self.white_list_patterns {
             validate_network_pattern(pattern)?;
         }
+        for rule in &self.peer_relay_allowlist {
+            rule.validate()?;
+        }
         self.source_ip_whitelist.validate()?;
         self.ip_geo.validate()?;
         if let Some(ikev2) = &self.ikev2 {
@@ -476,18 +547,47 @@ pub fn update_white_list(
 }
 
 pub fn update_peer_relay_allowlist(path: &Path, rules: &[PeerRelayRule]) -> anyhow::Result<()> {
+    let normalized = rules
+        .iter()
+        .map(PeerRelayRule::validate)
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let content = std::fs::read_to_string(path)?;
     let mut document = content.parse::<DocumentMut>()?;
-    let array = rules
+    let array = normalized
         .iter()
         .map(|rule| {
             let mut row = toml_edit::InlineTable::new();
             row.insert("network_code", Value::from(rule.network_code.as_str()));
-            row.insert("source", Value::from(rule.source.trunc().to_string()));
-            row.insert(
-                "destination",
-                Value::from(rule.destination.trunc().to_string()),
-            );
+            if rule.source_any {
+                row.insert("source_any", Value::from(true));
+            } else {
+                let items = rule
+                    .source_device_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Array>();
+                row.insert("source_device_ids", Value::Array(items));
+            }
+            if rule.destination_any {
+                row.insert("destination_any", Value::from(true));
+            } else {
+                let items = rule
+                    .destination_device_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Array>();
+                row.insert("destination_device_ids", Value::Array(items));
+            }
+            if rule.target_peer_any {
+                row.insert("target_peer_any", Value::from(true));
+            } else {
+                let items = rule
+                    .target_peers
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Array>();
+                row.insert("target_peers", Value::Array(items));
+            }
             Value::InlineTable(row)
         })
         .collect::<Array>();
@@ -797,8 +897,8 @@ key = "key.pem"
 # server_quic_bind = "[::]:29873"
 # 服务端互联传输协议：quic（默认，内置QUIC/TLS加密）、udp（裸UDP）或 tcp（裸TCP，适合经本机 sing-box Hy2 有序流转发）
 # peer_transport = "quic"
-# 发往其他服务器的中继包源和目标 IPv4 CIDR 白名单，省略或空列表表示全通
-# peer_relay_allowlist = [{ network_code = "office", source = "10.26.0.10/32", destination = "10.26.0.0/24" }]
+# 发往其他服务器的中继白名单（按设备 ID 与目标 VNTS 匹配），省略或空列表表示全通
+# peer_relay_allowlist = [{ network_code = "office", source_device_ids = ["dev-a"], destination_any = true, target_peers = ["server1.example.com:29873"] }]
 # 其他服务器地址列表
 # peer_servers = ["server1.example.com:29873", "192.168.1.100:29873"]
 # 服务器验证码，用于服务器之间的身份验证
@@ -854,23 +954,33 @@ lease_duration = 86400
         )
         .unwrap();
         for expected in [
-            vec![super::PeerRelayRule {
-                network_code: "office".into(),
-                source: "10.26.0.10/32".parse().unwrap(),
-                destination: "10.27.0.0/24".parse().unwrap(),
-            }],
+            vec![
+                super::PeerRelayRule {
+                    network_code: "office".into(),
+                    source_any: false,
+                    source_device_ids: vec!["dev-a".into(), "dev-b".into()],
+                    destination_any: true,
+                    destination_device_ids: Vec::new(),
+                    target_peer_any: false,
+                    target_peers: vec!["peer-1.example.com:29873".into()],
+                },
+                super::PeerRelayRule {
+                    network_code: "lab".into(),
+                    source_any: true,
+                    source_device_ids: Vec::new(),
+                    destination_any: false,
+                    destination_device_ids: vec!["gateway-1".into()],
+                    target_peer_any: true,
+                    target_peers: Vec::new(),
+                },
+            ],
             vec![],
         ] {
             super::update_peer_relay_allowlist(&path, &expected).unwrap();
             let content = std::fs::read_to_string(&path).unwrap();
             let loaded: ConfigFile = toml::from_str(&content).unwrap();
             assert_eq!(loaded.lease_duration, 86400);
-            assert_eq!(loaded.peer_relay_allowlist.len(), expected.len());
-            for (actual, expected) in loaded.peer_relay_allowlist.iter().zip(expected) {
-                assert_eq!(actual.network_code, expected.network_code);
-                assert_eq!(actual.source, expected.source);
-                assert_eq!(actual.destination, expected.destination);
-            }
+            assert_eq!(loaded.peer_relay_allowlist, expected);
         }
     }
 

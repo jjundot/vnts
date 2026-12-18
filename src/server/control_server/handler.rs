@@ -612,6 +612,7 @@ impl ControlHandler {
                             &session.network_code,
                             dest,
                             session.ip,
+                            &session.device_id,
                             data.clone(),
                         )
                         .await
@@ -665,6 +666,7 @@ impl ControlHandler {
                             &session.network_code,
                             dest,
                             session.ip,
+                            &session.device_id,
                             data.clone(),
                         )
                         .await
@@ -717,6 +719,7 @@ impl ControlHandler {
                             &session.network_code,
                             dest,
                             session.ip,
+                            &session.device_id,
                             data.clone(),
                         )
                         .await
@@ -743,7 +746,13 @@ impl ControlHandler {
                     let data = buf.freeze();
 
                     let forwarded = peer_manager
-                        .forward_with_best_route(&network_code, dest, session.ip, data.clone())
+                        .forward_with_best_route(
+                            &network_code,
+                            dest,
+                            session.ip,
+                            &session.device_id,
+                            data.clone(),
+                        )
                         .await;
 
                     if !forwarded

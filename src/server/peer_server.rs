@@ -1,6 +1,6 @@
 use crate::protocol::ProtoToBytesMut;
 use crate::protocol::control_message::NodeSubnetRoutes;
-use crate::protocol::ip_packet_protocol::{MsgType, NetPacket};
+use crate::protocol::ip_packet_protocol::NetPacket;
 use crate::protocol::server_message::{Payload, *};
 use crate::server::control_server::db::{self, PeerServerRecord, PeerServerSource};
 use crate::server::network_state_provider::NetworkStateProvider;
@@ -529,6 +529,56 @@ pub struct PeerServerManager {
 }
 
 impl PeerServerManager {
+    pub fn remote_network_codes(&self) -> Vec<String> {
+        self.ip_to_routes
+            .iter()
+            .filter(|entry| {
+                entry
+                    .value()
+                    .iter()
+                    .any(|routes| routes.value().iter().any(|r| r.peer_info.is_connected()))
+            })
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
+    pub fn remote_online_devices(
+        &self,
+        network_code: &str,
+    ) -> Vec<(
+        String,
+        String,
+        Ipv4Addr,
+        crate::server::control_server::db::ClientType,
+        String,
+    )> {
+        let mut result = Vec::new();
+        if let Some(ip_map) = self.ip_to_routes.get(network_code) {
+            for entry in ip_map.iter() {
+                let ip = *entry.key();
+                for route in entry.value() {
+                    if !route.peer_info.is_connected() {
+                        continue;
+                    }
+                    let Some(identity) = route.identity.as_ref() else {
+                        continue;
+                    };
+                    if identity.id.is_empty() {
+                        continue;
+                    }
+                    result.push((
+                        identity.id.clone(),
+                        identity.name.clone(),
+                        ip,
+                        route.client_type,
+                        route.peer_info.get_addr(),
+                    ));
+                }
+            }
+        }
+        result
+    }
+
     pub fn remote_client_infos(
         &self,
         network_code: &str,
@@ -586,7 +636,15 @@ impl PeerServerManager {
         *self.relay_allowlist.write() = rules;
     }
 
-    fn allows_relay(&self, network_code: &str, data: &[u8], session_ip: Ipv4Addr) -> bool {
+    fn allows_relay_route(
+        &self,
+        network_code: &str,
+        data: &[u8],
+        session_ip: Ipv4Addr,
+        source_device_id: &str,
+        dest_device_id: Option<&str>,
+        peer_addr: &str,
+    ) -> bool {
         let allowlist = self.relay_allowlist.read();
         let mut rules = allowlist
             .iter()
@@ -601,24 +659,25 @@ impl PeerServerManager {
         if Ipv4Addr::from(packet.src_id()) != session_ip {
             return false;
         }
-        let (source, destination) = match packet.msg_type() {
-            Ok(MsgType::Ikev2Relay | MsgType::WireGuardRelay) => {
-                let Some(ipv4) = pnet_packet::ipv4::Ipv4Packet::new(packet.payload()) else {
-                    return false;
-                };
-                if ipv4.get_version() != 4
-                    || usize::from(ipv4.get_header_length()) * 4
-                        < pnet_packet::ipv4::Ipv4Packet::minimum_packet_size()
-                    || usize::from(ipv4.get_total_length()) != packet.payload().len()
-                {
-                    return false;
-                }
-                (ipv4.get_source(), ipv4.get_destination())
-            }
-            Ok(_) => (session_ip, Ipv4Addr::from(packet.dest_id())),
-            Err(_) => return false,
-        };
-        rules.any(|rule| rule.source.contains(&source) && rule.destination.contains(&destination))
+        rules.any(|rule| {
+            let source_ok = rule.source_any
+                || (!source_device_id.is_empty()
+                    && rule
+                        .source_device_ids
+                        .iter()
+                        .any(|id| id == source_device_id));
+            let dest_ok = rule.destination_any
+                || dest_device_id.is_some_and(|dest_id| {
+                    !dest_id.is_empty()
+                        && rule
+                            .destination_device_ids
+                            .iter()
+                            .any(|id| id == dest_id)
+                });
+            let peer_ok =
+                rule.target_peer_any || rule.target_peers.iter().any(|peer| peer == peer_addr);
+            source_ok && dest_ok && peer_ok
+        })
     }
 
     pub async fn start_udp_server(self: Arc<Self>, bind_addr: SocketAddr) -> Result<()> {
@@ -2442,17 +2501,77 @@ impl PeerServerManager {
         }
     }
 
+    fn find_best_allowed_route(
+        &self,
+        network_code: &str,
+        target_ip: Ipv4Addr,
+        data: &[u8],
+        session_ip: Ipv4Addr,
+        source_device_id: &str,
+    ) -> Option<(Arc<PeerServerInfo>, u32, Option<u32>)> {
+        let local_latency = self
+            .network_state_provider
+            .get_network_state(network_code)
+            .and_then(|state| state.get_device_entry_by_ip(target_ip))
+            .and_then(|device| device.latency_ms);
+
+        if let Some(ip_map) = self.ip_to_routes.get(network_code)
+            && let Some(routes) = ip_map.get(&target_ip)
+        {
+            let mut best_route: Option<(Arc<PeerServerInfo>, u32)> = None;
+
+            for route in routes.value() {
+                if !route.peer_info.is_connected() {
+                    continue;
+                }
+                let peer_addr = route.peer_info.get_addr();
+                let dest_device_id = route
+                    .identity
+                    .as_ref()
+                    .map(|identity| identity.id.as_str())
+                    .filter(|id| !id.is_empty());
+                if !self.allows_relay_route(
+                    network_code,
+                    data,
+                    session_ip,
+                    source_device_id,
+                    dest_device_id,
+                    &peer_addr,
+                ) {
+                    continue;
+                }
+
+                let total_latency = route.total_latency();
+
+                match &best_route {
+                    None => {
+                        best_route = Some((route.peer_info.clone(), total_latency));
+                    }
+                    Some((_, current_best)) => {
+                        if total_latency < *current_best {
+                            best_route = Some((route.peer_info.clone(), total_latency));
+                        }
+                    }
+                }
+            }
+
+            if let Some((peer_info, total_latency)) = best_route {
+                return Some((peer_info, total_latency, local_latency));
+            }
+        }
+
+        None
+    }
+
     /// 找到最优路径并转发，返回 true 表示已转发到远端
     pub async fn forward_with_best_route(
         &self,
         network_code: &str,
         target_ip: Ipv4Addr,
         session_ip: Ipv4Addr,
+        source_device_id: &str,
         data: Bytes,
     ) -> bool {
-        if !self.allows_relay(network_code, &data, session_ip) {
-            return false;
-        }
         let local_has_client =
             if let Some(state) = self.network_state_provider.get_network_state(network_code) {
                 state.sender_map().contains_key(&target_ip)
@@ -2461,7 +2580,7 @@ impl PeerServerManager {
             };
 
         if let Some((peer_info, remote_latency, local_latency)) =
-            self.find_best_route(network_code, target_ip)
+            self.find_best_allowed_route(network_code, target_ip, &data, session_ip, source_device_id)
         {
             let should_forward = if let Some(local_lat) = local_latency {
                 if remote_latency < local_lat {
@@ -2658,7 +2777,7 @@ mod tests {
     }
 
     #[test]
-    fn relay_allowlist_checks_source_and_destination_in_the_same_rule() {
+    fn relay_allowlist_checks_source_destination_and_target_peer_in_the_same_rule() {
         let client: Ipv4Addr = "10.26.0.10".parse().unwrap();
         let other_client: Ipv4Addr = "10.26.0.11".parse().unwrap();
         let mut data = vec![0; HEAD_LENGTH + 20];
@@ -2672,53 +2791,216 @@ mod tests {
             .with_relay_allowlist(vec![
                 super::PeerRelayRule {
                     network_code: "office".into(),
-                    source: "10.26.0.10/32".parse().unwrap(),
-                    destination: "10.26.0.20/32".parse().unwrap(),
+                    source_any: false,
+                    source_device_ids: vec!["dev-a".into(), "dev-b".into()],
+                    destination_any: false,
+                    destination_device_ids: vec!["exit-1".into(), "exit-2".into()],
+                    target_peer_any: false,
+                    target_peers: vec!["peer-1:29873".into()],
                 },
                 super::PeerRelayRule {
                     network_code: "office".into(),
-                    source: "192.168.10.0/24".parse().unwrap(),
-                    destination: "192.168.20.0/24".parse().unwrap(),
+                    source_any: false,
+                    source_device_ids: vec!["dev-c".into()],
+                    destination_any: true,
+                    destination_device_ids: Vec::new(),
+                    target_peer_any: true,
+                    target_peers: Vec::new(),
                 },
                 super::PeerRelayRule {
                     network_code: "lab".into(),
-                    source: "10.26.0.10/32".parse().unwrap(),
-                    destination: "192.168.20.42/32".parse().unwrap(),
+                    source_any: true,
+                    source_device_ids: Vec::new(),
+                    destination_any: false,
+                    destination_device_ids: vec!["exit-1".into()],
+                    target_peer_any: false,
+                    target_peers: vec!["peer-2:29873".into()],
                 },
             ])
             .clone();
-        assert!(open.allows_relay("office", &data, other_client));
-        assert!(filtered.allows_relay("other", &data, other_client));
-        assert!(filtered.allows_relay("office", &data, client));
-        assert!(!filtered.allows_relay("office", &data, other_client));
 
-        let mut packet = NetPacket::new(&mut data).unwrap();
-        packet.set_dest_id(u32::from(Ipv4Addr::new(192, 168, 20, 42)));
-        assert!(!filtered.allows_relay("office", &data, client));
-        assert!(filtered.allows_relay("lab", &data, client));
+        // No rules on manager or network -> allow all
+        assert!(open.allows_relay_route(
+            "office",
+            &data,
+            other_client,
+            "dev-x",
+            Some("exit-x"),
+            "peer-9:29873"
+        ));
+        assert!(filtered.allows_relay_route(
+            "other",
+            &data,
+            other_client,
+            "dev-x",
+            Some("exit-x"),
+            "peer-9:29873"
+        ));
 
-        let mut packet = NetPacket::new(&mut data).unwrap();
-        packet.set_src_id(other_client.into());
-        assert!(!filtered.allows_relay("office", &data, other_client));
+        // Exact multi-select rule match
+        assert!(filtered.allows_relay_route(
+            "office",
+            &data,
+            client,
+            "dev-a",
+            Some("exit-2"),
+            "peer-1:29873"
+        ));
+        // Spoofed session_ip rejected
+        assert!(!filtered.allows_relay_route(
+            "office",
+            &data,
+            other_client,
+            "dev-a",
+            Some("exit-2"),
+            "peer-1:29873"
+        ));
+        // Wrong target peer rejected
+        assert!(!filtered.allows_relay_route(
+            "office",
+            &data,
+            client,
+            "dev-a",
+            Some("exit-2"),
+            "peer-2:29873"
+        ));
+        // Wrong destination device rejected
+        assert!(!filtered.allows_relay_route(
+            "office",
+            &data,
+            client,
+            "dev-a",
+            Some("exit-3"),
+            "peer-1:29873"
+        ));
+        // Missing destination device_id rejected unless destination_any = true
+        assert!(!filtered.allows_relay_route(
+            "office",
+            &data,
+            client,
+            "dev-a",
+            None,
+            "peer-1:29873"
+        ));
+        // destination_any + target_peer_any rule allows unknown/new devices & any peer
+        assert!(filtered.allows_relay_route(
+            "office",
+            &data,
+            client,
+            "dev-c",
+            None,
+            "peer-9:29873"
+        ));
+        // source_any rule in another network
+        assert!(filtered.allows_relay_route(
+            "lab",
+            &data,
+            client,
+            "new-device",
+            Some("exit-1"),
+            "peer-2:29873"
+        ));
+        assert!(!filtered.allows_relay_route(
+            "lab",
+            &data,
+            client,
+            "new-device",
+            Some("exit-1"),
+            "peer-1:29873"
+        ));
 
-        for kind in [MsgType::Ikev2Relay, MsgType::WireGuardRelay] {
-            let mut packet = NetPacket::new(&mut data).unwrap();
-            packet.set_msg_type(kind);
-            let mut ipv4 = pnet_packet::ipv4::MutableIpv4Packet::new(packet.payload_mut()).unwrap();
-            ipv4.set_version(4);
-            ipv4.set_header_length(5);
-            ipv4.set_total_length(20);
-            ipv4.set_source("192.168.10.42".parse().unwrap());
-            ipv4.set_destination("192.168.20.42".parse().unwrap());
-            assert!(filtered.allows_relay("office", &data, other_client));
-
-            let mut packet = NetPacket::new(&mut data).unwrap();
-            let mut ipv4 = pnet_packet::ipv4::MutableIpv4Packet::new(packet.payload_mut()).unwrap();
-            ipv4.set_destination("10.26.0.20".parse().unwrap());
-            assert!(!filtered.allows_relay("office", &data, other_client));
-        }
+        // Clearing allowlist re-opens all
         filtered.clone().set_relay_allowlist(Vec::new());
-        assert!(filtered.allows_relay("office", &data, other_client));
+        assert!(filtered.allows_relay_route(
+            "office",
+            &data,
+            other_client,
+            "dev-x",
+            Some("exit-x"),
+            "peer-9:29873"
+        ));
+    }
+
+    #[test]
+    fn find_best_allowed_route_skips_faster_disallowed_peer() {
+        let client: Ipv4Addr = "10.26.0.10".parse().unwrap();
+        let target: Ipv4Addr = "10.26.0.20".parse().unwrap();
+        let mut data = vec![0; HEAD_LENGTH + 20];
+        let mut packet = NetPacket::new(&mut data).unwrap();
+        packet.set_src_id(client.into());
+        packet.set_dest_id(target.into());
+        packet.set_msg_type(MsgType::Turn);
+
+        let fast_peer = Arc::new(PeerServerInfo::new("peer-fast:29873".to_string(), true));
+        fast_peer.update_latency(5);
+        fast_peer.inner.write().connected = true;
+
+        let allowed_peer = Arc::new(PeerServerInfo::new("peer-allowed:29873".to_string(), true));
+        allowed_peer.update_latency(25);
+        allowed_peer.inner.write().connected = true;
+
+        let mgr = manager()
+            .with_relay_allowlist(vec![super::PeerRelayRule {
+                network_code: "office".into(),
+                source_any: false,
+                source_device_ids: vec!["dev-a".into()],
+                destination_any: false,
+                destination_device_ids: vec!["exit-1".into()],
+                target_peer_any: false,
+                target_peers: vec!["peer-allowed:29873".into()],
+            }])
+            .clone();
+
+        let ip_map = DashMap::new();
+        ip_map.insert(
+            target,
+            vec![
+                IpRouteInfo {
+                    peer_info: fast_peer,
+                    client_latency_ms: 1,
+                    advertised_subnets: Vec::new(),
+                    client_type: crate::server::control_server::db::ClientType::Vnt,
+                    identity: Some(crate::protocol::rpc_message::ClientInfo {
+                        id: "exit-1".into(),
+                        name: "Exit Gateway".into(),
+                        version: "2.0".into(),
+                        key_sign: None,
+                        ip: target.into(),
+                        online: true,
+                        last_connected_time: 0,
+                        client_type: 0,
+                    }),
+                },
+                IpRouteInfo {
+                    peer_info: allowed_peer,
+                    client_latency_ms: 1,
+                    advertised_subnets: Vec::new(),
+                    client_type: crate::server::control_server::db::ClientType::Vnt,
+                    identity: Some(crate::protocol::rpc_message::ClientInfo {
+                        id: "exit-1".into(),
+                        name: "Exit Gateway".into(),
+                        version: "2.0".into(),
+                        key_sign: None,
+                        ip: target.into(),
+                        online: true,
+                        last_connected_time: 0,
+                        client_type: 0,
+                    }),
+                },
+            ],
+        );
+        mgr.ip_to_routes
+            .insert("office".to_string(), Arc::new(ip_map));
+
+        let selected = mgr
+            .find_best_allowed_route("office", target, &data, client, "dev-a")
+            .expect("allowed peer should be selected");
+        assert_eq!(selected.0.get_addr(), "peer-allowed:29873");
+
+        assert!(
+            mgr.find_best_allowed_route("office", target, &data, client, "dev-other")
+                .is_none()
+        );
     }
 
     #[test]

@@ -18,7 +18,7 @@ const { sectionStates, hasUnsavedChanges, updateSectionState } = useSettingsNavi
 const sections = [
   { id: 'access-control' as const, label: '访问控制', description: '网络编码白名单', icon: ShieldCheck },
   { id: 'source-ip-whitelist' as const, label: '源 IP 白名单', description: 'CIDR 与地区限制', icon: Globe },
-  { id: 'peer-relay-allowlist' as const, label: '跨 VNTS 中继', description: '源与目标网段白名单', icon: Network },
+  { id: 'peer-relay-allowlist' as const, label: '跨 VNTS 中继', description: '源设备、目标设备与目标 VNTS 白名单', icon: Network },
   { id: 'client-access' as const, label: '客户端接入', description: '订阅链接公网端点', icon: Link2 },
   { id: 'ikev2' as const, label: 'IKEv2 服务', description: '连接、端口与证书', icon: Radio },
   { id: 'wireguard' as const, label: 'WireGuard', description: 'UDP 接入与密钥', icon: Waves },

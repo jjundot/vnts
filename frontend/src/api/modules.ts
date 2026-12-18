@@ -8,6 +8,7 @@ import type {
   NetworkInfo,
   NetworkWhitelistSettings,
   SourceIpWhitelistSettings,
+  PeerRelayOptionsResponse,
   PeerRelayRule,
   IpGeoConfig,
   IpGeoSettingsResponse,
@@ -120,6 +121,7 @@ export const settingsApi = {
       body: payload,
     }),
   getPeerRelayAllowlist: () => request<PeerRelayRule[]>('/settings/peer-relay-allowlist'),
+  getPeerRelayOptions: () => request<PeerRelayOptionsResponse>('/settings/peer-relay-allowlist/options'),
   updatePeerRelayAllowlist: (body: PeerRelayRule[]) =>
     request<PeerRelayRule[]>('/settings/peer-relay-allowlist', { method: 'PUT', body }),
   getSourceIpWhitelist: () =>

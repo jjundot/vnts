@@ -67,16 +67,19 @@ pnpm build        # 类型检查 + 构建，产物写入 ../static/
 
 ## 服务器互联出站中继白名单
 
-在 Web 后台的「系统设置 → 跨 VNTS 中继」配置 IPv4 CIDR 规则，保存后立即生效并写入配置文件。也可以直接编辑配置文件并重启服务。规则按网络编号分组，同一条规则的源和目标必须同时匹配，命中任一规则即放行。单台设备使用 `/32`，任意地址使用 `0.0.0.0/0`。某个网络没有规则时允许该网络的所有出站中继。规则只检查本机发往对端 VNTS 的流量。同一台 VNTS 上的客户端之间仍可正常中继。
+在 Web 后台的「系统设置 → 跨 VNTS 中继」配置白名单规则，保存后立即生效并写入配置文件。也可以直接编辑配置文件并重启服务。规则按网络编号分组，同一条规则的**源设备**、**目标设备**和**目标 VNTS** 必须同时匹配，命中任一规则即放行。某个网络没有规则时允许该网络的所有出站中继。规则只检查本机发往对端 VNTS 的流量，同一台 VNTS 上的客户端之间仍可正常中继。
+
+- 源设备、目标设备均按 `device_id` 匹配，支持多选（Web 后台仅允许从当前在线设备中选择），也可勾选「任意节点」（`source_any = true` / `destination_any = true`）以兼容后续新增节点。
+- 目标 VNTS 按互联服务器地址匹配，支持单选、多选或勾选「任意 VNTS」（`target_peer_any = true`）。
 
 ```toml
 peer_relay_allowlist = [
-  { network_code = "office", source = "10.26.0.10/32", destination = "10.26.0.20/32" },
-  { network_code = "office", source = "192.168.10.0/24", destination = "192.168.20.0/24" },
+  { network_code = "office", source_device_ids = ["dev-a", "dev-b"], destination_device_ids = ["exit-gw"], target_peers = ["peer1.example.com:29873"] },
+  { network_code = "office", source_device_ids = ["dev-c"], destination_any = true, target_peer_any = true },
 ]
 ```
 
-普通 VNT 中继按包头的两端虚拟 IPv4 匹配，服务端无法读取客户端封装的 LAN 地址。IKEv2、WireGuard 中继按载荷内的源、目标 IPv4 匹配。每条规则须填写 `network_code`。
+每条规则须填写 `network_code`。
 
 ## 远程连接组
 

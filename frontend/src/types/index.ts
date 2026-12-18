@@ -223,8 +223,34 @@ export interface NetworkWhitelistSettings {
 
 export interface PeerRelayRule {
   network_code: string
-  source: string
-  destination: string
+  source_any: boolean
+  source_device_ids: string[]
+  destination_any: boolean
+  destination_device_ids: string[]
+  target_peer_any: boolean
+  target_peers: string[]
+}
+
+export interface PeerRelayDeviceOption {
+  device_id: string
+  device_name: string
+  ip: string | null
+  connection_id: string | null
+  client_type: ClientType
+  local_online: boolean
+  remote_peers: string[]
+}
+
+export interface PeerRelayPeerOption {
+  addr: string
+  connected: boolean
+  is_outbound: boolean
+  latency_ms: number
+}
+
+export interface PeerRelayOptionsResponse {
+  online_devices: Record<string, PeerRelayDeviceOption[]>
+  peer_servers: PeerRelayPeerOption[]
 }
 
 export interface SourceIpWhitelistSettings {
