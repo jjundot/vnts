@@ -1,18 +1,10 @@
 <script setup lang="ts">
 import { Gauge, Server, Trash2 } from '@lucide/vue'
 import type { PeerServerInfo } from '@/types'
-import { formatDuration } from '@/utils/format'
 
 defineProps<{ server: PeerServerInfo; direction: 'outbound' | 'inbound' }>()
 
 const emit = defineEmits<{ remove: [] }>()
-const poolRoleLabels = {
-  primary: '主用',
-  standby: '备用',
-  connecting: '连接中',
-  probing: '同步探测中',
-  draining: '排空中',
-}
 </script>
 
 <template>
@@ -53,28 +45,7 @@ const poolRoleLabels = {
       </button>
     </div>
 
-    <div v-if="server.tcp_connections?.length" class="mt-3 border-t border-slate-200 pt-3 dark:border-slate-700">
-      <div class="text-xs font-semibold text-slate-700 dark:text-slate-200">
-        TCP 连接池
-        <span class="ml-1 text-slate-500">{{ server.tcp_connections.filter(link => link.uptime_secs !== null).length }}/{{ server.tcp_connections.length }} 已连接</span>
-      </div>
-      <div class="mt-2 overflow-x-auto">
-        <table class="w-full whitespace-nowrap text-left text-xs text-slate-600 dark:text-slate-300">
-          <thead class="text-slate-500 dark:text-slate-400">
-            <tr><th>连接</th><th>角色</th><th>在线时长</th><th class="text-right">RTT</th></tr>
-          </thead>
-          <tbody>
-            <tr v-for="link in server.tcp_connections" :key="link.slot" class="border-t border-slate-200/70 dark:border-slate-700">
-              <td class="py-1.5">{{ link.slot }}</td>
-              <td :class="{ 'font-semibold text-emerald-700 dark:text-emerald-300': link.role === 'primary' }">{{ poolRoleLabels[link.role] }}</td>
-              <td class="tabular-nums">{{ link.uptime_secs === 0 ? '0秒' : formatDuration(link.uptime_secs) }}</td>
-              <td class="text-right tabular-nums">{{ link.rtt_ms === null ? '—' : `${link.rtt_ms} ms` }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-    <div v-else class="mt-3 flex items-center gap-1.5 border-t border-slate-100 pt-3 text-xs text-slate-500 dark:border-slate-700 dark:text-slate-400">
+    <div class="mt-3 flex items-center gap-1.5 border-t border-slate-100 pt-3 text-xs text-slate-500 dark:border-slate-700 dark:text-slate-400">
       <Gauge :size="13" class="shrink-0 text-slate-400 dark:text-slate-500" />
       延迟
       <span class="font-semibold tabular-nums text-slate-700 dark:text-slate-300">{{ server.latency_ms }} ms</span>

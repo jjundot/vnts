@@ -59,8 +59,6 @@ struct PeerServerInfoVO {
     latency_ms: u32,
     connected: bool,
     is_outbound: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    tcp_connections: Vec<crate::server::peer_server::TcpPoolConnectionStatus>,
 }
 
 #[derive(Serialize)]
@@ -2336,30 +2334,12 @@ async fn list_peer_servers(State(state): State<AppState>) -> ApiResponse<PeerSer
     let mut outbound = Vec::new();
     let mut inbound = Vec::new();
 
-    for (addr, tcp_connections, latency) in peer_manager.tcp_pool_status() {
-        outbound.push(PeerServerInfoVO {
-            addr,
-            latency_ms: latency.unwrap_or_default(),
-            connected: latency.is_some(),
-            is_outbound: true,
-            tcp_connections,
-        });
-    }
-
     for peer_info in peer_servers {
-        if peer_info.is_outbound()
-            && outbound
-                .iter()
-                .any(|peer| peer.addr == peer_info.get_addr())
-        {
-            continue;
-        }
         let info = PeerServerInfoVO {
             addr: peer_info.get_addr(),
             latency_ms: peer_info.get_latency(),
             connected: peer_info.is_connected(),
             is_outbound: peer_info.is_outbound(),
-            tcp_connections: Vec::new(),
         };
 
         if info.is_outbound {
