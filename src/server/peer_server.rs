@@ -586,9 +586,13 @@ impl PeerServerManager {
         *self.relay_allowlist.write() = rules;
     }
 
-    fn allows_relay(&self, data: &[u8], session_ip: Ipv4Addr) -> bool {
-        let rules = self.relay_allowlist.read();
-        if rules.is_empty() {
+    fn allows_relay(&self, network_code: &str, data: &[u8], session_ip: Ipv4Addr) -> bool {
+        let allowlist = self.relay_allowlist.read();
+        let mut rules = allowlist
+            .iter()
+            .filter(|rule| rule.network_code == network_code)
+            .peekable();
+        if rules.peek().is_none() {
             return true;
         }
         let Ok(packet) = NetPacket::new(data) else {
@@ -614,9 +618,7 @@ impl PeerServerManager {
             Ok(_) => (session_ip, Ipv4Addr::from(packet.dest_id())),
             Err(_) => return false,
         };
-        rules
-            .iter()
-            .any(|rule| rule.source.contains(&source) && rule.destination.contains(&destination))
+        rules.any(|rule| rule.source.contains(&source) && rule.destination.contains(&destination))
     }
 
     pub async fn start_udp_server(self: Arc<Self>, bind_addr: SocketAddr) -> Result<()> {
@@ -2448,7 +2450,7 @@ impl PeerServerManager {
         session_ip: Ipv4Addr,
         data: Bytes,
     ) -> bool {
-        if !self.allows_relay(&data, session_ip) {
+        if !self.allows_relay(network_code, &data, session_ip) {
             return false;
         }
         let local_has_client =
@@ -2669,26 +2671,35 @@ mod tests {
         let filtered = manager()
             .with_relay_allowlist(vec![
                 super::PeerRelayRule {
+                    network_code: "office".into(),
                     source: "10.26.0.10/32".parse().unwrap(),
                     destination: "10.26.0.20/32".parse().unwrap(),
                 },
                 super::PeerRelayRule {
+                    network_code: "office".into(),
                     source: "192.168.10.0/24".parse().unwrap(),
                     destination: "192.168.20.0/24".parse().unwrap(),
                 },
+                super::PeerRelayRule {
+                    network_code: "lab".into(),
+                    source: "10.26.0.10/32".parse().unwrap(),
+                    destination: "192.168.20.42/32".parse().unwrap(),
+                },
             ])
             .clone();
-        assert!(open.allows_relay(&data, other_client));
-        assert!(filtered.allows_relay(&data, client));
-        assert!(!filtered.allows_relay(&data, other_client));
+        assert!(open.allows_relay("office", &data, other_client));
+        assert!(filtered.allows_relay("other", &data, other_client));
+        assert!(filtered.allows_relay("office", &data, client));
+        assert!(!filtered.allows_relay("office", &data, other_client));
 
         let mut packet = NetPacket::new(&mut data).unwrap();
         packet.set_dest_id(u32::from(Ipv4Addr::new(192, 168, 20, 42)));
-        assert!(!filtered.allows_relay(&data, client));
+        assert!(!filtered.allows_relay("office", &data, client));
+        assert!(filtered.allows_relay("lab", &data, client));
 
         let mut packet = NetPacket::new(&mut data).unwrap();
         packet.set_src_id(other_client.into());
-        assert!(!filtered.allows_relay(&data, other_client));
+        assert!(!filtered.allows_relay("office", &data, other_client));
 
         for kind in [MsgType::Ikev2Relay, MsgType::WireGuardRelay] {
             let mut packet = NetPacket::new(&mut data).unwrap();
@@ -2699,15 +2710,15 @@ mod tests {
             ipv4.set_total_length(20);
             ipv4.set_source("192.168.10.42".parse().unwrap());
             ipv4.set_destination("192.168.20.42".parse().unwrap());
-            assert!(filtered.allows_relay(&data, other_client));
+            assert!(filtered.allows_relay("office", &data, other_client));
 
             let mut packet = NetPacket::new(&mut data).unwrap();
             let mut ipv4 = pnet_packet::ipv4::MutableIpv4Packet::new(packet.payload_mut()).unwrap();
             ipv4.set_destination("10.26.0.20".parse().unwrap());
-            assert!(!filtered.allows_relay(&data, other_client));
+            assert!(!filtered.allows_relay("office", &data, other_client));
         }
         filtered.clone().set_relay_allowlist(Vec::new());
-        assert!(filtered.allows_relay(&data, other_client));
+        assert!(filtered.allows_relay("office", &data, other_client));
     }
 
     #[test]

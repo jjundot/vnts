@@ -266,30 +266,28 @@ async fn get_peer_relay_allowlist(State(state): State<AppState>) -> Response {
     }
 }
 
-#[derive(Deserialize)]
-struct PeerRelayRuleInput {
-    source: ipnet::Ipv4Net,
-    destination: ipnet::Ipv4Net,
-}
-
 async fn put_peer_relay_allowlist(
     State(state): State<AppState>,
-    body: Result<Json<Vec<PeerRelayRuleInput>>, axum::extract::rejection::JsonRejection>,
+    body: Result<
+        Json<Vec<crate::utils::config::PeerRelayRule>>,
+        axum::extract::rejection::JsonRejection,
+    >,
 ) -> Response {
     let Some(manager) = state.control_service.get_peer_manager() else {
         return ApiResponse::<()>::err("服务器互联功能未启用").into_response();
     };
     let Ok(Json(body)) = body else {
-        return ApiResponse::<()>::err("源和目标均须填写有效的 IPv4 CIDR，例如 10.26.0.10/32")
+        return ApiResponse::<()>::err("须填写网络编号以及有效的源、目标 IPv4 CIDR")
             .into_response();
     };
-    let rules: Vec<_> = body
-        .into_iter()
-        .map(|rule| crate::utils::config::PeerRelayRule {
-            source: rule.source.trunc(),
-            destination: rule.destination.trunc(),
-        })
-        .collect();
+    let mut rules = body;
+    for rule in &mut rules {
+        if let Err(error) = validate_network_code(&rule.network_code) {
+            return ApiResponse::<()>::err(error.to_string()).into_response();
+        }
+        rule.source = rule.source.trunc();
+        rule.destination = rule.destination.trunc();
+    }
     let guard = state.config_update_lock.lock_owned().await;
     match tokio::task::spawn_blocking(move || {
         let _guard = guard;

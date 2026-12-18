@@ -222,6 +222,7 @@ export interface NetworkWhitelistSettings {
 }
 
 export interface PeerRelayRule {
+  network_code: string
   source: string
   destination: string
 }

@@ -36,11 +36,7 @@ pub struct ConfigFile {
     pub server_quic_bind: Option<SocketAddr>,
     #[serde(default)]
     pub peer_transport: PeerTransportMode,
-    #[serde(
-        default,
-        alias = "peer_relay_source_allowlist",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peer_relay_allowlist: Vec<PeerRelayRule>,
     #[serde(default)]
     pub peer_servers: Vec<String>,
@@ -53,33 +49,11 @@ pub struct ConfigFile {
     pub(crate) port_mappings: Vec<crate::server::reverse_proxy::MappingRule>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
-#[serde(from = "PeerRelayRuleInput")]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PeerRelayRule {
+    pub network_code: String,
     pub source: Ipv4Net,
     pub destination: Ipv4Net,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum PeerRelayRuleInput {
-    Pair {
-        source: Ipv4Net,
-        destination: Ipv4Net,
-    },
-    Source(Ipv4Net),
-}
-
-impl From<PeerRelayRuleInput> for PeerRelayRule {
-    fn from(input: PeerRelayRuleInput) -> Self {
-        match input {
-            PeerRelayRuleInput::Pair { source, destination } => Self { source, destination },
-            PeerRelayRuleInput::Source(source) => Self {
-                source,
-                destination: Ipv4Net::default(),
-            },
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
@@ -508,6 +482,7 @@ pub fn update_peer_relay_allowlist(path: &Path, rules: &[PeerRelayRule]) -> anyh
         .iter()
         .map(|rule| {
             let mut row = toml_edit::InlineTable::new();
+            row.insert("network_code", Value::from(rule.network_code.as_str()));
             row.insert("source", Value::from(rule.source.trunc().to_string()));
             row.insert(
                 "destination",
@@ -516,7 +491,6 @@ pub fn update_peer_relay_allowlist(path: &Path, rules: &[PeerRelayRule]) -> anyh
             Value::InlineTable(row)
         })
         .collect::<Array>();
-    document.remove("peer_relay_source_allowlist");
     document["peer_relay_allowlist"] = Item::Value(Value::Array(array));
     persist_document(path, document.to_string())
 }
@@ -824,7 +798,7 @@ key = "key.pem"
 # 服务端互联传输协议：quic（默认，内置QUIC/TLS加密）、udp（裸UDP）或 tcp（裸TCP，适合经本机 sing-box Hy2 有序流转发）
 # peer_transport = "quic"
 # 发往其他服务器的中继包源和目标 IPv4 CIDR 白名单，省略或空列表表示全通
-# peer_relay_allowlist = [{ source = "10.26.0.10/32", destination = "10.26.0.0/24" }]
+# peer_relay_allowlist = [{ network_code = "office", source = "10.26.0.10/32", destination = "10.26.0.0/24" }]
 # 其他服务器地址列表
 # peer_servers = ["server1.example.com:29873", "192.168.1.100:29873"]
 # 服务器验证码，用于服务器之间的身份验证
@@ -868,7 +842,7 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn saving_relay_rules_replaces_legacy_key_and_keeps_other_settings() {
+    fn saving_grouped_relay_rules_keeps_other_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(
@@ -876,12 +850,12 @@ mod tests {
             r#"
 network = "10.26.0.0/24"
 lease_duration = 86400
-peer_relay_source_allowlist = ["10.26.0.10/32"]
 "#,
         )
         .unwrap();
         for expected in [
             vec![super::PeerRelayRule {
+                network_code: "office".into(),
                 source: "10.26.0.10/32".parse().unwrap(),
                 destination: "10.27.0.0/24".parse().unwrap(),
             }],
@@ -889,31 +863,14 @@ peer_relay_source_allowlist = ["10.26.0.10/32"]
         ] {
             super::update_peer_relay_allowlist(&path, &expected).unwrap();
             let content = std::fs::read_to_string(&path).unwrap();
-            assert!(!content.contains("peer_relay_source_allowlist"));
             let loaded: ConfigFile = toml::from_str(&content).unwrap();
             assert_eq!(loaded.lease_duration, 86400);
             assert_eq!(loaded.peer_relay_allowlist.len(), expected.len());
             for (actual, expected) in loaded.peer_relay_allowlist.iter().zip(expected) {
+                assert_eq!(actual.network_code, expected.network_code);
                 assert_eq!(actual.source, expected.source);
                 assert_eq!(actual.destination, expected.destination);
             }
-        }
-    }
-
-    #[test]
-    fn relay_allowlist_parses_pairs_and_legacy_source_entries() {
-        for (setting, destination) in [
-            (r#"peer_relay_allowlist = [{ source = "10.26.0.10/32", destination = "10.26.0.20/32" }]"#, "10.26.0.20/32"),
-            (r#"peer_relay_source_allowlist = ["10.26.0.10/32"]"#, "0.0.0.0/0"),
-        ] {
-            let config: ConfigFile = toml::from_str(&format!(
-                "network = \"10.26.0.0/24\"\nlease_duration = 86400\n{setting}"
-            )).unwrap();
-            let [rule] = config.peer_relay_allowlist.as_slice() else {
-                panic!("expected one relay rule");
-            };
-            assert_eq!(rule.source.to_string(), "10.26.0.10/32");
-            assert_eq!(rule.destination.to_string(), destination);
         }
     }
 
