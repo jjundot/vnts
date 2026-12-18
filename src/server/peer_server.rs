@@ -66,12 +66,19 @@ const UDP_PEER_IDLE_TIMEOUT_SECS: u64 = 30;
 const UDP_PEER_AUTH_TIMEOUT_SECS: u64 = 5;
 const TCP_PEER_CHANNEL_CAPACITY: usize = 4096;
 const TCP_PEER_WRITE_BATCH_LIMIT: usize = 64;
-const TCP_PEER_PING_INTERVAL_SECS: u64 = 2;
+const TCP_PEER_PING_INTERVAL_SECS: u64 = 6;
 const TCP_POOL_SIZE: usize = 3;
 const TCP_SWITCH_RTT_MS: u32 = 60;
-const TCP_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const TCP_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const TCP_DRAIN_TIME: Duration = Duration::from_secs(1);
 const TCP_PEER_IDLE_TIMEOUT_SECS: u64 = 30;
+
+fn smooth_tcp_rtt(prev: Option<u32>, sample: u32) -> u32 {
+    match prev {
+        Some(prev) => ((u64::from(prev) * 3 + u64::from(sample) + 2) / 4) as u32,
+        None => sample,
+    }
+}
 
 enum PeerDatagramError {
     TooLarge,
@@ -2009,7 +2016,9 @@ impl PeerServerManager {
         peer_info.update_latency(latency);
         let mut inner = peer_info.inner.write();
         if inner.tcp_sender.is_some() {
-            inner.tcp_probe = Some((rtt.min(u64::from(u32::MAX)) as u32, Instant::now()));
+            let sample = rtt.min(u64::from(u32::MAX)) as u32;
+            let smoothed = smooth_tcp_rtt(inner.tcp_probe.map(|(prev, _)| prev), sample);
+            inner.tcp_probe = Some((smoothed, Instant::now()));
         }
         log::debug!("Peer {} latency: {} ms", peer_info.get_addr(), latency);
     }
@@ -3848,5 +3857,22 @@ mod tests {
             .unwrap();
         assert!(client_manager.get_peer_servers().is_empty());
         assert!(client_manager.tcp_pool_status().is_empty());
+    }
+
+    #[test]
+    fn smooth_tcp_rtt_damps_single_spike_and_tracks_sustained_shift() {
+        let mut rtt = super::smooth_tcp_rtt(None, 100);
+        assert_eq!(rtt, 100);
+
+        // A single +100ms spike should not cross the 60ms switch threshold.
+        let spiked = super::smooth_tcp_rtt(Some(rtt), 200);
+        assert_eq!(spiked, 125);
+        assert!(spiked - 100 < super::TCP_SWITCH_RTT_MS);
+
+        // Sustained +100ms degradation converges past the 60ms threshold.
+        for _ in 0..4 {
+            rtt = super::smooth_tcp_rtt(Some(rtt), 200);
+        }
+        assert!(rtt - 100 >= super::TCP_SWITCH_RTT_MS);
     }
 }
