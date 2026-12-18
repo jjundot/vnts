@@ -66,7 +66,11 @@ const UDP_PEER_IDLE_TIMEOUT_SECS: u64 = 30;
 const UDP_PEER_AUTH_TIMEOUT_SECS: u64 = 5;
 const TCP_PEER_CHANNEL_CAPACITY: usize = 4096;
 const TCP_PEER_WRITE_BATCH_LIMIT: usize = 64;
-const TCP_PEER_PING_INTERVAL_SECS: u64 = 10;
+const TCP_PEER_PING_INTERVAL_SECS: u64 = 2;
+const TCP_POOL_SIZE: usize = 3;
+const TCP_SWITCH_RTT_MS: u32 = 60;
+const TCP_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const TCP_DRAIN_TIME: Duration = Duration::from_secs(1);
 const TCP_PEER_IDLE_TIMEOUT_SECS: u64 = 30;
 
 enum PeerDatagramError {
@@ -342,6 +346,26 @@ pub struct PeerServerInfo {
     inner: Arc<parking_lot::RwLock<PeerServerInfoInner>>,
 }
 
+#[derive(serde::Serialize)]
+pub struct TcpPoolConnectionStatus {
+    slot: usize,
+    role: &'static str,
+    uptime_secs: Option<u64>,
+    rtt_ms: Option<u32>,
+}
+
+struct TcpPoolMember {
+    peer: Arc<PeerServerInfo>,
+    retire: Arc<tokio::sync::Notify>,
+    retiring: bool,
+}
+
+#[derive(Default)]
+struct TcpPeerPool {
+    members: [Option<TcpPoolMember>; TCP_POOL_SIZE],
+    primary: Option<usize>,
+}
+
 struct PeerServerInfoInner {
     addr: String,
     latency_ms: u32,
@@ -349,6 +373,10 @@ struct PeerServerInfoInner {
     connection: Option<quinn::Connection>,
     udp_sender: Option<UdpPeerSender>,
     tcp_sender: Option<tokio::sync::mpsc::Sender<Bytes>>,
+    tcp_active: bool,
+    tcp_connected_at: Option<Instant>,
+    tcp_probe: Option<(u32, Instant)>,
+    tcp_routes_synced: bool,
     connected: bool,
     is_outbound: bool,
 }
@@ -363,6 +391,10 @@ impl PeerServerInfo {
                 connection: None,
                 udp_sender: None,
                 tcp_sender: None,
+                tcp_active: true,
+                tcp_connected_at: None,
+                tcp_probe: None,
+                tcp_routes_synced: false,
                 connected: false,
                 is_outbound,
             })),
@@ -391,13 +423,59 @@ impl PeerServerInfo {
         inner.connected = true;
     }
 
-    fn set_connected_tcp(&self, tcp_sender: tokio::sync::mpsc::Sender<Bytes>) {
+    fn set_connected_tcp(&self, tcp_sender: tokio::sync::mpsc::Sender<Bytes>, active: bool) {
         let mut inner = self.inner.write();
         inner.sender = None;
         inner.connection = None;
         inner.udp_sender = None;
         inner.tcp_sender = Some(tcp_sender);
+        inner.tcp_active = active;
+        inner.tcp_connected_at = Some(Instant::now());
         inner.connected = true;
+    }
+
+    fn can_forward(&self) -> bool {
+        let inner = self.inner.read();
+        inner.connected
+            && inner
+                .tcp_sender
+                .as_ref()
+                .is_none_or(|sender| inner.tcp_active && !sender.is_closed())
+    }
+
+    fn tcp_ready_rtt(&self) -> Option<u32> {
+        let inner = self.inner.read();
+        let (rtt, observed) = inner.tcp_probe?;
+        let sender = inner.tcp_sender.as_ref()?;
+        (inner.tcp_routes_synced && !sender.is_closed() && observed.elapsed() < TCP_PROBE_TIMEOUT)
+            .then_some(rtt)
+    }
+
+    fn tcp_probe_expired(&self) -> bool {
+        let inner = self.inner.read();
+        inner
+            .tcp_probe
+            .map(|(_, observed)| observed)
+            .or(inner.tcp_connected_at)
+            .is_some_and(|observed| observed.elapsed() >= TCP_PROBE_TIMEOUT)
+    }
+
+    fn set_tcp_relay_role(&self, active: bool) -> bool {
+        let mut inner = self.inner.write();
+        let Some(sender) = &inner.tcp_sender else {
+            return false;
+        };
+        let message = ServerMessage {
+            payload: Some(Payload::TcpRelayRole(ServerTcpRelayRole { active })),
+        };
+        if sender
+            .try_send(message.encode_bytes_mut().freeze())
+            .is_err()
+        {
+            return false;
+        }
+        inner.tcp_active = active;
+        true
     }
 
     fn udp_sender(&self) -> Option<UdpPeerSender> {
@@ -448,7 +526,7 @@ impl PeerServerInfo {
         };
 
         if let Some(tcp_sender) = tcp_sender {
-            tcp_sender.send(data).await?;
+            tokio::time::timeout(TCP_PROBE_TIMEOUT, tcp_sender.send(data)).await??;
             Ok(())
         } else if let Some(udp_sender) = udp_sender {
             udp_sender.send_payload(UDP_FRAME_CONTROL, &data).await
@@ -526,6 +604,7 @@ pub struct PeerServerManager {
     // network_code -> (ip -> 路由列表)，按延迟排序取 top N
     ip_to_routes: Arc<NetworkRouteMap>,
     outbound_tasks: Arc<DashMap<String, OutboundTask>>,
+    tcp_pools: Arc<DashMap<String, Arc<parking_lot::Mutex<TcpPeerPool>>>>,
 }
 
 impl PeerServerManager {
@@ -570,6 +649,7 @@ impl PeerServerManager {
             peer_servers: Arc::new(parking_lot::RwLock::new(Vec::new())),
             ip_to_routes: Arc::new(DashMap::new()),
             outbound_tasks: Arc::new(DashMap::new()),
+            tcp_pools: Arc::new(DashMap::new()),
         }
     }
 
@@ -721,7 +801,7 @@ impl PeerServerManager {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(TCP_PEER_CHANNEL_CAPACITY);
         let peer_info = Arc::new(PeerServerInfo::new(addr.to_string(), false));
-        peer_info.set_connected_tcp(tx);
+        peer_info.set_connected_tcp(tx, !auth_req.tcp_standby);
         self.peer_servers.write().push(peer_info.clone());
 
         self.run_tcp_peer_loop(peer_info, framed_write, framed_read, rx)
@@ -737,7 +817,7 @@ impl PeerServerManager {
         mut framed_read: FramedRead<tokio::net::tcp::OwnedReadHalf, LengthDelimitedCodec>,
         mut rx: tokio::sync::mpsc::Receiver<Bytes>,
     ) {
-        let write_handle = tokio::spawn(async move {
+        let write_loop = async move {
             while let Some(data) = rx.recv().await {
                 if let Err(e) = framed_write.feed(data).await {
                     log::warn!("tcp peer send error: {}", e);
@@ -764,7 +844,8 @@ impl PeerServerManager {
                     break;
                 }
             }
-        });
+        };
+        tokio::pin!(write_loop);
 
         let mut network_codes = HashSet::<String>::new();
         let mut last_recv = Instant::now();
@@ -779,6 +860,7 @@ impl PeerServerManager {
 
         loop {
             tokio::select! {
+                _ = &mut write_loop => break,
                 rs = framed_read.next() => {
                     match rs {
                         Some(Ok(bytes)) => {
@@ -814,6 +896,10 @@ impl PeerServerManager {
                     }
                 }
                 _ = ping_interval.tick() => {
+                    if peer_info.is_outbound() && peer_info.tcp_probe_expired() {
+                        log::warn!("TCP peer {} probe timeout", peer_info.get_addr());
+                        break;
+                    }
                     if last_recv.elapsed() > Duration::from_secs(TCP_PEER_IDLE_TIMEOUT_SECS) {
                         log::warn!(
                             "TCP peer {} idle timeout ({}s), closing",
@@ -830,7 +916,6 @@ impl PeerServerManager {
             }
         }
 
-        write_handle.abort();
         peer_info.set_disconnected();
         self.cleanup_routes(&peer_info, &network_codes);
         self.peer_servers
@@ -1311,6 +1396,15 @@ impl PeerServerManager {
     ) -> (JoinHandle<()>, tokio::sync::oneshot::Sender<()>) {
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
 
+        if self.transport_mode == PeerTransportMode::Tcp {
+            let pool = Arc::new(parking_lot::Mutex::new(TcpPeerPool::default()));
+            self.tcp_pools.insert(peer_addr.clone(), pool.clone());
+            let handle = tokio::spawn(async move {
+                self.run_tcp_pool(peer_addr, pool, stop_rx).await;
+            });
+            return (handle, stop_tx);
+        }
+
         let handle = tokio::spawn(async move {
             loop {
                 log::info!("Connecting to peer server: {}", peer_addr);
@@ -1357,12 +1451,129 @@ impl PeerServerManager {
         match self.transport_mode {
             PeerTransportMode::Quic => self.connect_to_peer_once_quic(peer_addr).await,
             PeerTransportMode::Udp => self.connect_to_peer_once_udp(peer_addr).await,
-            PeerTransportMode::Tcp => self.connect_to_peer_once_tcp(peer_addr).await,
+            PeerTransportMode::Tcp => unreachable!("TCP peers use the connection pool"),
         }
     }
 
-    async fn connect_to_peer_once_tcp(self: Arc<Self>, peer_addr: String) -> Result<()> {
-        let addr = resolve_peer_addr(&peer_addr).await?;
+    async fn run_tcp_pool(
+        self: Arc<Self>,
+        addr: String,
+        pool: Arc<parking_lot::Mutex<TcpPeerPool>>,
+        mut stop: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let mut slots = tokio::task::JoinSet::new();
+        for slot in 0..TCP_POOL_SIZE {
+            let (manager, addr, pool) = (self.clone(), addr.clone(), pool.clone());
+            slots.spawn(async move {
+                loop {
+                    let peer = Arc::new(PeerServerInfo::new(addr.clone(), true));
+                    let retire = Arc::new(tokio::sync::Notify::new());
+                    pool.lock().members[slot] = Some(TcpPoolMember {
+                        peer: peer.clone(),
+                        retire: retire.clone(),
+                        retiring: false,
+                    });
+                    let connection = manager.clone().connect_to_peer_once_tcp(&addr, peer);
+                    tokio::pin!(connection);
+                    let rolling = tokio::select! {
+                        result = &mut connection => {
+                            if let Err(error) = result {
+                                log::warn!("TCP peer {addr} slot {}: {error:#}", slot + 1);
+                            }
+                            false
+                        }
+                        _ = retire.notified() => {
+                            tokio::select! {
+                                _ = &mut connection => {}
+                                _ = tokio::time::sleep(TCP_DRAIN_TIME) => {}
+                            }
+                            true
+                        }
+                    };
+                    manager.remove_tcp_pool_member(&pool, slot);
+                    if !rolling {
+                        tokio::time::sleep(Duration::from_secs(1 + rand::random::<u64>() % 3))
+                            .await;
+                    }
+                }
+            });
+        }
+
+        let mut check = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tokio::select! {
+                _ = &mut stop => break,
+                _ = check.tick() => self.select_tcp_primary(&pool),
+                result = slots.join_next() => {
+                    log::error!("TCP connection pool for {addr} exited unexpectedly: {result:?}");
+                    break;
+                }
+            }
+        }
+        slots.shutdown().await;
+        for slot in 0..TCP_POOL_SIZE {
+            self.remove_tcp_pool_member(&pool, slot);
+        }
+        self.tcp_pools
+            .remove_if(&addr, |_, current| Arc::ptr_eq(current, &pool));
+    }
+
+    fn remove_tcp_pool_member(&self, pool: &parking_lot::Mutex<TcpPeerPool>, slot: usize) {
+        let mut pool = pool.lock();
+        if let Some(member) = pool.members[slot].take() {
+            member.peer.set_disconnected();
+            if pool.primary == Some(slot) {
+                pool.primary = None;
+            }
+            self.cleanup_all_routes(&member.peer);
+            self.peer_servers
+                .write()
+                .retain(|peer| !Arc::ptr_eq(peer, &member.peer));
+        }
+    }
+
+    fn select_tcp_primary(&self, pool: &parking_lot::Mutex<TcpPeerPool>) {
+        let mut pool = pool.lock();
+        let current = pool.primary;
+        let current_rtt =
+            current.and_then(|slot| pool.members[slot].as_ref()?.peer.tcp_ready_rtt());
+        let candidates = pool
+            .members
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, member)| {
+                let member = member.as_ref().filter(|member| !member.retiring)?;
+                Some((member.peer.tcp_ready_rtt()?, slot))
+            });
+        let Some((best_rtt, best)) = candidates.min() else {
+            return;
+        };
+        if current == Some(best)
+            || current_rtt.is_some_and(|rtt| rtt.saturating_sub(best_rtt) < TCP_SWITCH_RTT_MS)
+        {
+            return;
+        }
+        let Some(next) = &pool.members[best] else {
+            return;
+        };
+        if !next.peer.set_tcp_relay_role(true) {
+            return;
+        }
+        if let Some(old) = current.and_then(|slot| pool.members[slot].as_mut()) {
+            old.retiring = true;
+            old.peer.set_tcp_relay_role(false);
+            old.peer.inner.write().tcp_active = false;
+            old.retire.notify_one();
+        }
+        pool.primary = Some(best);
+    }
+
+    async fn connect_to_peer_once_tcp(
+        self: Arc<Self>,
+        peer_addr: &str,
+        peer_info: Arc<PeerServerInfo>,
+    ) -> Result<()> {
+        let addr = resolve_peer_addr(peer_addr).await?;
         let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
             .await
             .with_context(|| format!("tcp peer connect timeout: {}", peer_addr))?
@@ -1376,6 +1587,7 @@ impl PeerServerManager {
         let auth_req = ServerMessage {
             payload: Some(Payload::AuthReq(ServerAuthRequest {
                 token_hash: self.token_hash.clone(),
+                tcp_standby: true,
             })),
         };
         framed_write
@@ -1402,8 +1614,7 @@ impl PeerServerManager {
         log::info!("Connected to peer server via raw TCP: {}", peer_addr);
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(TCP_PEER_CHANNEL_CAPACITY);
-        let peer_info = Arc::new(PeerServerInfo::new(peer_addr.clone(), true));
-        peer_info.set_connected_tcp(tx);
+        peer_info.set_connected_tcp(tx, false);
         self.peer_servers.write().push(peer_info.clone());
 
         self.run_tcp_peer_loop(peer_info, framed_write, framed_read, rx)
@@ -1432,6 +1643,7 @@ impl PeerServerManager {
         let auth_req = ServerMessage {
             payload: Some(Payload::AuthReq(ServerAuthRequest {
                 token_hash: self.token_hash.clone(),
+                tcp_standby: false,
             })),
         };
         let auth_bytes = auth_req.encode_bytes_mut().freeze();
@@ -1598,6 +1810,7 @@ impl PeerServerManager {
         let auth_req = ServerMessage {
             payload: Some(Payload::AuthReq(ServerAuthRequest {
                 token_hash: self.token_hash.clone(),
+                tcp_standby: false,
             })),
         };
         framed_write
@@ -1658,6 +1871,13 @@ impl PeerServerManager {
             Some(Payload::ClientInfoRes(res)) => {
                 self.handle_client_info_response(peer_info, network_codes, res)
                     .await;
+                peer_info.inner.write().tcp_routes_synced = true;
+            }
+            Some(Payload::TcpRelayRole(role)) if !peer_info.is_outbound() => {
+                let mut inner = peer_info.inner.write();
+                if inner.tcp_sender.is_some() {
+                    inner.tcp_active = role.active;
+                }
             }
             _ => {
                 log::warn!("unexpected message from peer: {}", peer_info.get_addr());
@@ -1787,6 +2007,10 @@ impl PeerServerManager {
 
         let latency = (rtt / 2) as u32; // 单向延迟
         peer_info.update_latency(latency);
+        let mut inner = peer_info.inner.write();
+        if inner.tcp_sender.is_some() {
+            inner.tcp_probe = Some((rtt.min(u64::from(u32::MAX)) as u32, Instant::now()));
+        }
         log::debug!("Peer {} latency: {} ms", peer_info.get_addr(), latency);
     }
 
@@ -1895,7 +2119,14 @@ impl PeerServerManager {
                             routes.push(route_info.clone());
                         }
                         routes.sort_by_key(|r| r.total_latency());
-                        routes.truncate(MAX_ROUTES_PER_IP);
+                        let mut other_routes = 0;
+                        routes.retain(|route| {
+                            if route.peer_info.tcp_sender().is_some() {
+                                return true;
+                            }
+                            other_routes += 1;
+                            other_routes <= MAX_ROUTES_PER_IP
+                        });
                     })
                     .or_insert_with(|| vec![route_info]);
             }
@@ -2123,7 +2354,7 @@ impl PeerServerManager {
             let mut best_route: Option<(Arc<PeerServerInfo>, u32)> = None;
 
             for route in routes.value() {
-                if !route.peer_info.is_connected() {
+                if !route.peer_info.can_forward() {
                     continue;
                 }
 
@@ -2153,6 +2384,62 @@ impl PeerServerManager {
         self.peer_servers.read().clone()
     }
 
+    pub fn tcp_pool_status(&self) -> Vec<(String, Vec<TcpPoolConnectionStatus>, Option<u32>)> {
+        self.tcp_pools
+            .iter()
+            .map(|entry| {
+                let pool = entry.value().lock();
+                let connections = pool
+                    .members
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, member)| {
+                        let ready = member
+                            .as_ref()
+                            .is_some_and(|member| member.peer.tcp_ready_rtt().is_some());
+                        let inner = member.as_ref().map(|member| member.peer.inner.read());
+                        let connected = inner.as_ref().is_some_and(|inner| inner.connected);
+                        TcpPoolConnectionStatus {
+                            slot: slot + 1,
+                            role: if member.as_ref().is_some_and(|member| member.retiring) {
+                                "draining"
+                            } else if !connected {
+                                "connecting"
+                            } else if pool.primary == Some(slot) {
+                                "primary"
+                            } else if ready {
+                                "standby"
+                            } else {
+                                "probing"
+                            },
+                            uptime_secs: inner
+                                .as_ref()
+                                .filter(|_| connected)
+                                .and_then(|inner| inner.tcp_connected_at)
+                                .map(|since| since.elapsed().as_secs()),
+                            rtt_ms: inner
+                                .as_ref()
+                                .and_then(|inner| inner.tcp_probe)
+                                .filter(|(_, observed)| observed.elapsed() < TCP_PROBE_TIMEOUT)
+                                .map(|(rtt, _)| rtt),
+                        }
+                    })
+                    .collect();
+                let latency = pool.primary.and_then(|slot| {
+                    let peer = &pool.members[slot].as_ref()?.peer;
+                    peer.can_forward().then(|| peer.get_latency())
+                });
+                (entry.key().clone(), connections, latency)
+            })
+            .collect()
+    }
+
+    pub fn start_outbound_peer(self: &Arc<Self>, addr: String) {
+        self.outbound_tasks
+            .entry(addr.clone())
+            .or_insert_with(|| self.clone().connect_to_peer(addr));
+    }
+
     pub async fn load_and_start_outbound_peers(self: Arc<Self>) -> Result<()> {
         let records = db::load_all_peer_servers().await?;
 
@@ -2164,8 +2451,7 @@ impl PeerServerManager {
                 record.source
             );
 
-            let (handle, stop_tx) = self.clone().connect_to_peer(peer_addr.clone());
-            self.outbound_tasks.insert(peer_addr, (handle, stop_tx));
+            self.start_outbound_peer(peer_addr);
         }
 
         Ok(())
@@ -2189,9 +2475,7 @@ impl PeerServerManager {
 
         db::save_peer_server(&record).await?;
 
-        let (handle, stop_tx) = self.clone().connect_to_peer(server_addr.clone());
-        self.outbound_tasks
-            .insert(server_addr.clone(), (handle, stop_tx));
+        self.start_outbound_peer(server_addr.clone());
 
         log::info!("Added outbound peer: {}", server_addr);
         Ok(())
@@ -2256,7 +2540,7 @@ impl PeerServerManager {
                 let ip = *entry.key();
                 let routes = entry.value();
                 for route in routes {
-                    if !route.peer_info.is_connected() {
+                    if !route.peer_info.can_forward() {
                         continue;
                     }
                     let server_addr = route.peer_info.get_addr();
@@ -2362,24 +2646,30 @@ impl PeerServerManager {
 
         let msg_bytes = forward_msg.encode_bytes_mut().freeze();
 
-        if let Some(tcp_sender) = peer_info.tcp_sender() {
-            return match tcp_sender.try_send(msg_bytes) {
-                Ok(()) => {
-                    log::debug!(
-                        "Forwarded data via raw TCP to peer server: {}",
-                        peer_info.get_addr()
-                    );
-                    true
+        {
+            let inner = peer_info.inner.read();
+            if let Some(tcp_sender) = &inner.tcp_sender {
+                if !inner.tcp_active {
+                    return false;
                 }
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    log::debug!(
-                        "TCP peer send queue full for {}, dropping packet",
-                        peer_info.get_addr()
-                    );
-                    true
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
-            };
+                return match tcp_sender.try_send(msg_bytes) {
+                    Ok(()) => {
+                        log::debug!(
+                            "Forwarded data via raw TCP to peer server: {}",
+                            peer_info.get_addr()
+                        );
+                        true
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        log::debug!(
+                            "TCP peer send queue full for {}, dropping packet",
+                            peer_info.get_addr()
+                        );
+                        true
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+                };
+            }
         }
 
         if let Some(udp_sender) = peer_info.udp_sender() {
@@ -2576,6 +2866,7 @@ impl Clone for PeerServerManager {
             peer_servers: self.peer_servers.clone(),
             ip_to_routes: self.ip_to_routes.clone(),
             outbound_tasks: self.outbound_tasks.clone(),
+            tcp_pools: self.tcp_pools.clone(),
         }
     }
 }
@@ -2883,6 +3174,7 @@ mod tests {
         let auth = ServerMessage {
             payload: Some(Payload::AuthReq(ServerAuthRequest {
                 token_hash: manager.token_hash.clone(),
+                tcp_standby: false,
             })),
         };
         framed_write
@@ -3401,7 +3693,10 @@ mod tests {
             crate::utils::config::PeerTransportMode::Tcp,
         ));
         let err = bad_client
-            .connect_to_peer_once(format!("127.0.0.1:{}", server_addr.port()))
+            .connect_to_peer_once_tcp(
+                &format!("127.0.0.1:{}", server_addr.port()),
+                Arc::new(PeerServerInfo::new("auth-test".into(), true)),
+            )
             .await
             .expect_err("bad TCP token should fail auth");
         assert!(err.to_string().contains("auth failed"));
@@ -3417,7 +3712,7 @@ mod tests {
             client_provider,
             crate::utils::config::PeerTransportMode::Tcp,
         ));
-        let (_handle, stop_tx) = client_manager
+        let (handle, stop_tx) = client_manager
             .clone()
             .connect_to_peer(format!("localhost:{}", server_addr.port()));
 
@@ -3426,7 +3721,7 @@ mod tests {
                 if let Some(peer) = client_manager
                     .get_peer_servers()
                     .into_iter()
-                    .find(|p| p.is_connected())
+                    .find(|p| p.can_forward())
                 {
                     return peer;
                 }
@@ -3470,6 +3765,88 @@ mod tests {
         .await
         .expect("TCP peer synced remote client routes");
 
+        let pool = client_manager
+            .tcp_pools
+            .get(&peer.get_addr())
+            .unwrap()
+            .value()
+            .clone();
+        let (original, standby, standby_slot) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    {
+                        let pool = pool.lock();
+                        if let Some(primary) = pool.primary
+                            && pool.members.iter().all(|member| {
+                                member
+                                    .as_ref()
+                                    .is_some_and(|member| member.peer.tcp_ready_rtt().is_some())
+                            })
+                        {
+                            let standby = (primary + 1) % super::TCP_POOL_SIZE;
+                            break (
+                                primary,
+                                pool.members[standby].as_ref().unwrap().peer.clone(),
+                                standby,
+                            );
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("all TCP slots became ready");
+
+        let set_rtts = |primary_rtt, standby_rtt| {
+            let state = pool.lock();
+            for (slot, member) in state.members.iter().enumerate() {
+                let rtt = if slot == original {
+                    primary_rtt
+                } else if slot == standby_slot {
+                    standby_rtt
+                } else {
+                    primary_rtt
+                };
+                member.as_ref().unwrap().peer.inner.write().tcp_probe =
+                    Some((rtt, std::time::Instant::now()));
+            }
+        };
+        set_rtts(159, 100);
+        client_manager.select_tcp_primary(&pool);
+        assert_eq!(pool.lock().primary, Some(original));
+        set_rtts(160, 100);
+        client_manager.select_tcp_primary(&pool);
+        assert_eq!(pool.lock().primary, Some(standby_slot));
+        assert!(Arc::ptr_eq(
+            &client_manager
+                .find_best_route("net-tcp", target_ip)
+                .unwrap()
+                .0,
+            &standby
+        ));
+        let retired = pool.lock().members[original].as_ref().unwrap().peer.clone();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (_, links, _) = client_manager.tcp_pool_status().pop().unwrap();
+                if !retired.is_connected()
+                    && links
+                        .iter()
+                        .all(|link| matches!(link.role, "primary" | "standby"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("old primary closed and the pool returned to three ready slots");
+
         let _ = stop_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(client_manager.get_peer_servers().is_empty());
+        assert!(client_manager.tcp_pool_status().is_empty());
     }
 }

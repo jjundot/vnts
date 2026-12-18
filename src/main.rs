@@ -228,7 +228,7 @@ async fn init_peer_manager(conf: &PeerConf, control_service: &ControlService) {
             let manager = peer_manager.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                manager.connect_to_peer(peer_addr);
+                manager.start_outbound_peer(peer_addr);
             });
         }
     }

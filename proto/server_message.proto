@@ -20,6 +20,7 @@ message ServerMessage {
     ServerForwardData forward_data = 6;
     ServerClientInfoRequest client_info_req = 7;
     ServerClientInfoResponse client_info_res = 8;
+    ServerTcpRelayRole tcp_relay_role = 9;
   }
 }
 
@@ -32,6 +33,11 @@ message ServerForwardData {
 // 服务端认证请求
 message ServerAuthRequest {
   string token_hash = 1; // SHA256(token)
+  bool tcp_standby = 2;
+}
+
+message ServerTcpRelayRole {
+  bool active = 1;
 }
 
 // 服务端认证响应

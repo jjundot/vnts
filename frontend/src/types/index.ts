@@ -138,7 +138,15 @@ export interface UpdateDevicePayload {
   wireguard_private_key?: string
 }
 
+export interface TcpPoolConnectionStatus {
+  slot: number
+  role: 'primary' | 'standby' | 'connecting' | 'probing' | 'draining'
+  uptime_secs: number | null
+  rtt_ms: number | null
+}
+
 export interface PeerServerInfo {
+  tcp_connections?: TcpPoolConnectionStatus[]
   addr: string
   latency_ms: number
   connected: boolean
