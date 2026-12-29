@@ -29,7 +29,9 @@ pub struct TurnConfig {
     pub tcp_bind: Option<SocketAddr>,
     pub quic_bind: Option<SocketAddr>,
     pub ws_bind: Option<SocketAddr>,
+    pub allow_plain_ws: bool,
     pub ws_path: Option<String>,
+    pub ws_host: Option<String>,
     pub cert: Option<PathBuf>,
     pub key: Option<PathBuf>,
 }
@@ -52,6 +54,21 @@ pub async fn turn_server_start(
             certificate_fingerprint = Some(hex::encode(calculated_hash));
         }
     }
+    let ws_path = config
+        .ws_path
+        .as_deref()
+        .map(ws_crypto::normalize_ws_path)
+        .transpose()?;
+    let ws_host = config
+        .ws_host
+        .as_deref()
+        .map(ws_crypto::normalize_ws_host)
+        .transpose()?;
+    if config.ws_bind.is_some() && config.allow_plain_ws && ws_path.is_none() {
+        log::warn!(
+            "Plain ws:// is enabled without ws_path restriction; configure ws_path (and optionally ws_host) or set allow_plain_ws = false to reduce active probe exposure"
+        );
+    }
     // TCP 和 WS 绑定同一地址时，使用混合监听自动检测协议（tcp://、wss://、ws://）
     if config.tcp_bind == config.ws_bind {
         if let Some(addr) = config.tcp_bind {
@@ -60,7 +77,9 @@ pub async fn turn_server_start(
                     addr,
                     certs: certs.clone(),
                     key: key.clone_key(),
-                    ws_path: config.ws_path.clone(),
+                    allow_plain_ws: config.allow_plain_ws,
+                    ws_path: ws_path.clone(),
+                    ws_host: ws_host.clone(),
                 },
                 control_service.clone(),
             )
@@ -84,7 +103,9 @@ pub async fn turn_server_start(
                     addr: ws_bind,
                     certs: certs.clone(),
                     key: key.clone_key(),
-                    ws_path: config.ws_path.clone(),
+                    allow_plain_ws: config.allow_plain_ws,
+                    ws_path: ws_path.clone(),
+                    ws_host: ws_host.clone(),
                 },
                 control_service.clone(),
             )

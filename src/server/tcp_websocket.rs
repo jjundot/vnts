@@ -1,5 +1,8 @@
 use crate::server::control_server::service::ControlService;
-use crate::server::ws_crypto::{WS_HANDSHAKE_TIMEOUT, WsServerCrypto};
+use crate::server::ws_crypto::{
+    MAX_CONCURRENT_CONNECTIONS, MAX_CONCURRENT_WS_HANDSHAKES, WS_HANDSHAKE_TIMEOUT,
+    WsServerCrypto, send_disguised_not_found, ws_protocol_config,
+};
 use anyhow::Context;
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -8,20 +11,25 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
-use tokio_tungstenite::accept_async;
+use tokio_tungstenite::accept_async_with_config;
 
 pub struct HybridConfig {
     pub addr: SocketAddr,
     pub certs: Vec<CertificateDer<'static>>,
     pub key: PrivateKeyDer<'static>,
+    pub allow_plain_ws: bool,
     pub ws_path: Option<String>,
+    pub ws_host: Option<String>,
 }
 
 pub async fn listen(config: HybridConfig, control_service: ControlService) -> anyhow::Result<()> {
     let ws_crypto = WsServerCrypto::new(config.certs.clone(), &config.key)?;
+    let allow_plain_ws = config.allow_plain_ws;
     let ws_path = config.ws_path.map(Arc::<str>::from);
+    let ws_host = config.ws_host.map(Arc::<str>::from);
     let tls_config = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(config.certs, config.key)
@@ -33,12 +41,26 @@ pub async fn listen(config: HybridConfig, control_service: ControlService) -> an
         .context(format!("bind error:{}", config.addr))?;
 
     log::info!(
-        "TCP/WSS/WS listening on: {} (TLS + encrypted plain WS)",
-        config.addr
+        "TCP/WSS/WS listening on: {} ({})",
+        config.addr,
+        if allow_plain_ws {
+            "TLS + encrypted plain WS"
+        } else {
+            "TLS only, plain WS disabled"
+        }
     );
 
     tokio::spawn(async move {
-        hybrid_accept(tls_acceptor, ws_crypto, ws_path, listener, control_service).await;
+        hybrid_accept(
+            tls_acceptor,
+            ws_crypto,
+            allow_plain_ws,
+            ws_path,
+            ws_host,
+            listener,
+            control_service,
+        )
+        .await;
     });
 
     Ok(())
@@ -47,12 +69,16 @@ pub async fn listen(config: HybridConfig, control_service: ControlService) -> an
 async fn hybrid_accept(
     tls_acceptor: TlsAcceptor,
     ws_crypto: WsServerCrypto,
+    allow_plain_ws: bool,
     ws_path: Option<Arc<str>>,
+    ws_host: Option<Arc<str>>,
     listener: TcpListener,
     control_service: ControlService,
 ) {
+    let conn_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let handshake_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_WS_HANDSHAKES));
     loop {
-        let (stream, peer_addr) = match listener.accept().await {
+        let (mut stream, peer_addr) = match listener.accept().await {
             Ok(connection) => connection,
             Err(error) => {
                 log::error!("hybrid tcp accept error: {error}");
@@ -60,16 +86,29 @@ async fn hybrid_accept(
                 continue;
             }
         };
+        let Ok(conn_permit) = conn_limiter.clone().try_acquire_owned() else {
+            log::warn!("hybrid connection limit reached, rejecting {peer_addr}");
+            drop(stream);
+            continue;
+        };
+        let Ok(handshake_permit) = handshake_limiter.clone().try_acquire_owned() else {
+            log::warn!("hybrid handshake concurrency limit reached, rejecting {peer_addr}");
+            drop(stream);
+            drop(conn_permit);
+            continue;
+        };
         log::info!("accept connection: {peer_addr}");
 
         let tls_acceptor = tls_acceptor.clone();
         let ws_crypto = ws_crypto.clone();
         let ws_path = ws_path.clone();
+        let ws_host = ws_host.clone();
         let control_service = control_service.clone();
         if let Err(e) = stream.set_nodelay(true) {
             log::debug!("set_nodelay error: {e:?}");
         }
         tokio::spawn(async move {
+            let _conn_permit = conn_permit;
             let mut first = [0u8; 1];
             let peeked = match tokio::time::timeout(Duration::from_secs(5), stream.peek(&mut first))
                 .await
@@ -96,8 +135,13 @@ async fn hybrid_accept(
                     {
                         Ok(Ok(tls_stream)) => {
                             log::info!("TLS handshake success: {peer_addr}");
-                            if let Err(e) =
-                                handle_connection(peer_addr, tls_stream, control_service).await
+                            if let Err(e) = handle_connection(
+                                peer_addr,
+                                tls_stream,
+                                control_service,
+                                handshake_permit,
+                            )
+                            .await
                             {
                                 log::error!(
                                     "handle_connection error:{:?}, peer_addr={peer_addr}",
@@ -114,13 +158,20 @@ async fn hybrid_accept(
                     }
                 }
                 b'G' => {
+                    if !allow_plain_ws {
+                        log::debug!("rejecting plain ws:// while disabled, peer_addr={peer_addr}");
+                        send_disguised_not_found(&mut stream).await;
+                        return;
+                    }
                     log::info!("Detected plain WebSocket protocol: {peer_addr}");
                     if let Err(e) = handle_plain_websocket(
                         peer_addr,
                         stream,
                         ws_crypto,
                         ws_path.as_deref(),
+                        ws_host.as_deref(),
                         control_service,
+                        handshake_permit,
                     )
                     .await
                     {
@@ -145,10 +196,13 @@ pub(crate) async fn handle_plain_websocket(
     stream: TcpStream,
     ws_crypto: WsServerCrypto,
     ws_path: Option<&str>,
+    ws_host: Option<&str>,
     control_service: ControlService,
+    handshake_permit: OwnedSemaphorePermit,
 ) -> anyhow::Result<()> {
-    let mut ws_stream = crate::server::ws_crypto::accept_plain_ws(stream, ws_path).await?;
+    let mut ws_stream = crate::server::ws_crypto::accept_plain_ws(stream, ws_path, ws_host).await?;
     let cipher = crate::server::ws_crypto::server_handshake(&mut ws_stream, &ws_crypto).await?;
+    drop(handshake_permit);
     crate::server::websocket::ws_stream_handle(addr, ws_stream, control_service, Some(cipher)).await
 }
 
@@ -156,6 +210,7 @@ async fn handle_connection(
     addr: SocketAddr,
     tls_stream: TlsStream<TcpStream>,
     control_service: ControlService,
+    handshake_permit: OwnedSemaphorePermit,
 ) -> anyhow::Result<()> {
     let mut peekable_stream = PeekableStream::new(tls_stream);
 
@@ -167,9 +222,16 @@ async fn handle_connection(
 
     if is_websocket {
         log::info!("Detected WebSocket protocol: {addr}");
-        handle_websocket(addr, peekable_stream.into_inner(), control_service).await
+        handle_websocket(
+            addr,
+            peekable_stream.into_inner(),
+            control_service,
+            handshake_permit,
+        )
+        .await
     } else {
         log::info!("Detected TCP protocol: {addr}");
+        drop(handshake_permit);
         crate::server::tcp::stream_handle(addr, peekable_stream.into_inner(), control_service).await
     }
 }
@@ -182,14 +244,19 @@ async fn handle_websocket<S>(
     addr: SocketAddr,
     stream: S,
     control_service: ControlService,
+    handshake_permit: OwnedSemaphorePermit,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let ws_stream = tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, accept_async(stream))
-        .await
-        .context("WebSocket handshake timed out")?
-        .context("WebSocket handshake failed")?;
+    let ws_stream = tokio::time::timeout(
+        WS_HANDSHAKE_TIMEOUT,
+        accept_async_with_config(stream, Some(ws_protocol_config())),
+    )
+    .await
+    .context("WebSocket handshake timed out")?
+    .context("WebSocket handshake failed")?;
+    drop(handshake_permit);
     crate::server::websocket::ws_stream_handle(addr, ws_stream, control_service, None).await
 }
 
@@ -422,7 +489,9 @@ mod tests {
         let accept_task = tokio::spawn(hybrid_accept(
             tls_acceptor,
             ws_crypto,
+            true,
             Some(Arc::from(DEFAULT_WS_PATH)),
+            None,
             listener,
             control_service,
         ));
@@ -609,6 +678,89 @@ mod tests {
                 }
                 other => panic!("expected HTTP 404, got {other:?}"),
             }
+        }
+
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn hybrid_accept_rejects_plain_ws_when_disabled_but_keeps_wss() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+        let ws_crypto = WsServerCrypto::new(vec![cert_der.clone()], &key_der).unwrap();
+
+        let tls_config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let control_service = ControlService::new_with_groups(
+            Ipv4Net::new(std::net::Ipv4Addr::new(10, 26, 0, 0), 24).unwrap(),
+            HashMap::new(),
+            NetworkWhitelist::default(),
+            Duration::from_secs(3600),
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+        let accept_task = tokio::spawn(hybrid_accept(
+            tls_acceptor,
+            ws_crypto,
+            false,
+            Some(Arc::from(DEFAULT_WS_PATH)),
+            None,
+            listener,
+            control_service,
+        ));
+
+        // 1. Plain ws:// is rejected with disguised HTTP 404
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let err = client_async(
+                format!("ws://127.0.0.1:{}{}", addr.port(), DEFAULT_WS_PATH),
+                tcp,
+            )
+            .await
+            .unwrap_err();
+            match err {
+                tungstenite::Error::Http(resp) => {
+                    assert_eq!(resp.status(), tungstenite::http::StatusCode::NOT_FOUND);
+                }
+                other => panic!("expected HTTP 404 when plain ws disabled, got {other:?}"),
+            }
+        }
+
+        // 2. wss:// still works on the same port
+        {
+            let client_tls = Arc::new(
+                ClientConfig::builder()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+                    .with_no_client_auth(),
+            );
+            let connector = TlsConnector::from(client_tls);
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let tls = connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+                .unwrap();
+            let (mut ws, _) = client_async(format!("wss://127.0.0.1:{}", addr.port()), tls)
+                .await
+                .unwrap();
+            ws.send(Message::Binary(make_reg("dev-wss-only").into()))
+                .await
+                .unwrap();
+            let resp = match ws.next().await.unwrap().unwrap() {
+                Message::Binary(data) => data,
+                other => panic!("unexpected wss frame: {other:?}"),
+            };
+            assert!(ResponseMessage::is_reg_response(&resp));
         }
 
         accept_task.abort();

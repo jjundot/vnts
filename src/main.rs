@@ -79,7 +79,9 @@ async fn main() -> anyhow::Result<()> {
         tcp_bind: conf.tcp_bind,
         quic_bind: conf.quic_bind,
         ws_bind: conf.ws_bind,
+        allow_plain_ws: conf.allow_plain_ws,
         ws_path: conf.ws_path.clone(),
+        ws_host: conf.ws_host.clone(),
         cert: conf.cert.clone(),
         key: conf.key.clone(),
     };

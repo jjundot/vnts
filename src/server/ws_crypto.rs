@@ -11,16 +11,39 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::SigningKey;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio_tungstenite::{WebSocketStream, accept_hdr_async};
+use tokio_tungstenite::{WebSocketStream, accept_hdr_async_with_config};
 use tungstenite::Message;
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::http::StatusCode;
+use tungstenite::protocol::WebSocketConfig as TungsteniteWebSocketConfig;
 
 #[allow(dead_code)]
 pub const DEFAULT_WS_PATH: &str = "/speed/doAnalsLoad.do";
 pub const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const MAX_WS_MESSAGE_SIZE: usize = 1024 * 1024;
+pub const MAX_WS_FRAME_SIZE: usize = 1024 * 1024;
+pub const MAX_WS_WRITE_BUFFER_SIZE: usize = 2 * 1024 * 1024;
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 4096;
+pub const MAX_CONCURRENT_WS_HANDSHAKES: usize = 256;
+
+const MAX_HTTP_UPGRADE_HEADER_LEN: usize = 8 * 1024;
+const DISGUISED_NOT_FOUND_BODY: &str = "<html>\r\n\
+<head><title>404 Not Found</title></head>\r\n\
+<body>\r\n\
+<center><h1>404 Not Found</h1></center>\r\n\
+<hr><center>nginx</center>\r\n\
+</body>\r\n\
+</html>\r\n";
+
+pub fn ws_protocol_config() -> TungsteniteWebSocketConfig {
+    let mut config = TungsteniteWebSocketConfig::default();
+    config.max_message_size = Some(MAX_WS_MESSAGE_SIZE);
+    config.max_frame_size = Some(MAX_WS_FRAME_SIZE);
+    config.max_write_buffer_size = MAX_WS_WRITE_BUFFER_SIZE;
+    config
+}
 
 const PROTOCOL_VERSION: u8 = 0x01;
 const TRANSCRIPT_LABEL: &[u8] = b"vnt-ws-aead-v1";
@@ -247,27 +270,294 @@ pub fn normalize_ws_path(path: &str) -> anyhow::Result<String> {
     Ok(trimmed.to_string())
 }
 
-pub async fn accept_plain_ws(
-    stream: TcpStream,
+pub fn normalize_ws_host(host: &str) -> anyhow::Result<String> {
+    let trimmed = host.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && !trimmed
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            && !trimmed.contains(['/', '?', '#', '@']),
+        "ws_host must be a valid host or host:port without whitespace or path characters"
+    );
+    ensure!(
+        trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')),
+        "ws_host contains invalid characters"
+    );
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+pub struct PrefixedStream<S> {
+    prefix: Bytes,
+    inner: S,
+}
+
+impl<S> PrefixedStream<S> {
+    fn new(prefix: Bytes, inner: S) -> Self {
+        Self { prefix, inner }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let to_copy = self.prefix.len().min(buf.remaining());
+            let chunk = self.prefix.split_to(to_copy);
+            buf.put_slice(&chunk);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+fn disguised_not_found_bytes() -> Vec<u8> {
+    format!(
+        "HTTP/1.1 404 Not Found\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+Content-Length: {}\r\n\
+Connection: close\r\n\
+\r\n\
+{}",
+        DISGUISED_NOT_FOUND_BODY.len(),
+        DISGUISED_NOT_FOUND_BODY
+    )
+    .into_bytes()
+}
+
+pub async fn send_disguised_not_found(stream: &mut TcpStream) {
+    let response = disguised_not_found_bytes();
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        let _ = stream.write_all(&response).await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+    })
+    .await;
+}
+
+fn strip_optional_port(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &host[..=end + 1];
+        }
+        return host;
+    }
+    if host.bytes().filter(|&b| b == b':').count() == 1 {
+        return host.split_once(':').map_or(host, |(h, _)| h);
+    }
+    host
+}
+
+fn host_matches(actual_host: &str, expected_host: &str) -> bool {
+    let actual = actual_host.trim();
+    let expected = expected_host.trim();
+    if actual.eq_ignore_ascii_case(expected) {
+        return true;
+    }
+    let expected_has_port = if let Some(rest) = expected.strip_prefix('[') {
+        rest.find(']').is_some_and(|idx| rest[idx + 1..].starts_with(':'))
+    } else {
+        expected.contains(':')
+    };
+    if !expected_has_port {
+        return strip_optional_port(actual).eq_ignore_ascii_case(expected);
+    }
+    false
+}
+
+fn validate_plain_ws_upgrade_headers(
+    header_bytes: &[u8],
     expected_path: Option<&str>,
-) -> anyhow::Result<WebSocketStream<TcpStream>> {
-    let expected = expected_path.map(str::to_owned);
+    expected_host: Option<&str>,
+) -> bool {
+    let Ok(header_text) = std::str::from_utf8(header_bytes) else {
+        return false;
+    };
+    let mut lines = header_text.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        return false;
+    };
+    let mut parts = request_line.split(' ');
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if method != "GET" || version != "HTTP/1.1" || !target.starts_with('/') {
+        return false;
+    }
+    let req_path = target.split_once('?').map_or(target, |(p, _)| p);
+    if let Some(expected_path) = expected_path
+        && req_path != expected_path
+    {
+        return false;
+    }
+
+    let mut has_upgrade_websocket = false;
+    let mut has_connection_upgrade = false;
+    let mut has_ws_key = false;
+    let mut has_ws_version_13 = false;
+    let mut seen_host: Option<&str> = None;
+
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("upgrade") {
+            if value.eq_ignore_ascii_case("websocket") {
+                has_upgrade_websocket = true;
+            }
+        } else if name.eq_ignore_ascii_case("connection") {
+            if value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+            {
+                has_connection_upgrade = true;
+            }
+        } else if name.eq_ignore_ascii_case("sec-websocket-key") {
+            if !value.is_empty() {
+                has_ws_key = true;
+            }
+        } else if name.eq_ignore_ascii_case("sec-websocket-version") {
+            if value == "13" {
+                has_ws_version_13 = true;
+            }
+        } else if name.eq_ignore_ascii_case("host") {
+            if seen_host.is_some() {
+                return false;
+            }
+            seen_host = Some(value);
+        }
+    }
+
+    if !(has_upgrade_websocket && has_connection_upgrade && has_ws_key && has_ws_version_13) {
+        return false;
+    }
+    let Some(actual_host) = seen_host else {
+        return false;
+    };
+    if let Some(expected_host) = expected_host
+        && !host_matches(actual_host, expected_host)
+    {
+        return false;
+    }
+    true
+}
+
+async fn read_http_upgrade_headers(stream: &mut TcpStream) -> anyhow::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let _ = pos;
+            return Ok(Some(buf));
+        }
+        if buf.len() >= MAX_HTTP_UPGRADE_HEADER_LEN {
+            return Ok(None);
+        }
+        let to_read = (MAX_HTTP_UPGRADE_HEADER_LEN - buf.len()).min(chunk.len());
+        let n = stream.read(&mut chunk[..to_read]).await?;
+        if n == 0 {
+            bail!("peer closed during plain WebSocket upgrade");
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+pub async fn accept_plain_ws(
+    mut stream: TcpStream,
+    expected_path: Option<&str>,
+    expected_host: Option<&str>,
+) -> anyhow::Result<WebSocketStream<PrefixedStream<TcpStream>>> {
+    let header_buf = match tokio::time::timeout(
+        WS_HANDSHAKE_TIMEOUT,
+        read_http_upgrade_headers(&mut stream),
+    )
+    .await
+    .context("plain WebSocket upgrade read timed out")??
+    {
+        Some(buf) => buf,
+        None => {
+            send_disguised_not_found(&mut stream).await;
+            bail!("plain WebSocket upgrade headers too large");
+        }
+    };
+
+    let header_end = header_buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+        .unwrap_or(header_buf.len());
+
+    if !validate_plain_ws_upgrade_headers(&header_buf[..header_end], expected_path, expected_host) {
+        send_disguised_not_found(&mut stream).await;
+        bail!("plain WebSocket upgrade rejected (disguised 404)");
+    }
+
+    let expected_path_owned = expected_path.map(str::to_owned);
+    let expected_host_owned = expected_host.map(str::to_owned);
     let callback = move |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
-        if let Some(expected_path) = expected.as_deref()
-            && req.uri().path() != expected_path
-        {
+        let path_ok = expected_path_owned
+            .as_deref()
+            .is_none_or(|expected| req.uri().path() == expected);
+        let host_ok = expected_host_owned.as_deref().is_none_or(|expected| {
+            req.headers()
+                .get("host")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|actual| host_matches(actual, expected))
+        });
+        if !path_ok || !host_ok {
             let err = tungstenite::http::Response::builder()
                 .status(StatusCode::NOT_FOUND)
-                .body(Some("Not Found".to_string()))
-                .unwrap_or_else(|_| ErrorResponse::new(Some("Not Found".to_string())));
+                .header("content-type", "text/html; charset=utf-8")
+                .body(Some(DISGUISED_NOT_FOUND_BODY.to_string()))
+                .unwrap_or_else(|_| ErrorResponse::new(Some(DISGUISED_NOT_FOUND_BODY.to_string())));
             return Err(err);
         }
         Ok(response)
     };
-    tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, accept_hdr_async(stream, callback))
-        .await
-        .context("plain WebSocket upgrade timed out")?
-        .context("plain WebSocket upgrade failed")
+    let prefixed = PrefixedStream::new(Bytes::from(header_buf), stream);
+    tokio::time::timeout(
+        WS_HANDSHAKE_TIMEOUT,
+        accept_hdr_async_with_config(prefixed, callback, Some(ws_protocol_config())),
+    )
+    .await
+    .context("plain WebSocket upgrade timed out")?
+    .context("plain WebSocket upgrade failed")
 }
 
 /// 完成 ws:// 握手后的 1-RTT X25519 + ChaCha20-Poly1305 内层会话加密握手。
@@ -550,7 +840,9 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
-            let mut ws = accept_plain_ws(tcp, Some(DEFAULT_WS_PATH)).await.unwrap();
+            let mut ws = accept_plain_ws(tcp, Some(DEFAULT_WS_PATH), None)
+                .await
+                .unwrap();
             let (mut send_cipher, mut recv_cipher) =
                 server_handshake(&mut ws, &server_crypto).await.unwrap();
             let msg = match ws.next().await.unwrap().unwrap() {
@@ -643,7 +935,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
-            accept_plain_ws(tcp, Some(DEFAULT_WS_PATH)).await
+            accept_plain_ws(tcp, Some(DEFAULT_WS_PATH), None).await
         });
 
         let tcp = TcpStream::connect(addr).await.unwrap();
@@ -654,5 +946,62 @@ mod tests {
             other => panic!("expected HTTP 404, got {other:?}"),
         }
         assert!(server.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn accept_plain_ws_rejects_wrong_host_and_non_ws_probe_with_disguised_404() {
+        // 1. Mismatched Host header returns HTTP 404
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            accept_plain_ws(tcp, Some(DEFAULT_WS_PATH), Some("speedtest.cn")).await
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let url = format!("ws://127.0.0.1:{}{}", addr.port(), DEFAULT_WS_PATH);
+        let err = client_async(url, tcp).await.unwrap_err();
+        match err {
+            tungstenite::Error::Http(resp) => assert_eq!(resp.status(), StatusCode::NOT_FOUND),
+            other => panic!("expected HTTP 404, got {other:?}"),
+        }
+        assert!(server.await.unwrap().is_err());
+
+        // 2. Non-WS plain HTTP GET probe gets disguised 404 (not tungstenite 400 error text)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            accept_plain_ws(tcp, Some(DEFAULT_WS_PATH), Some("speedtest.cn")).await
+        });
+
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tcp.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 404 Not Found\r\n"), "got: {text}");
+        assert!(!text.to_ascii_lowercase().contains("websocket"), "leaked ws hint: {text}");
+        assert!(server.await.unwrap().is_err());
+    }
+
+    #[test]
+    fn ws_protocol_config_caps_message_and_frame_sizes() {
+        let cfg = ws_protocol_config();
+        assert_eq!(cfg.max_message_size, Some(MAX_WS_MESSAGE_SIZE));
+        assert_eq!(cfg.max_frame_size, Some(MAX_WS_FRAME_SIZE));
+        assert_eq!(cfg.max_write_buffer_size, MAX_WS_WRITE_BUFFER_SIZE);
+    }
+
+    #[test]
+    fn host_matching_handles_case_ports_and_ipv6() {
+        assert!(host_matches("SpeedTest.CN", "speedtest.cn"));
+        assert!(host_matches("speedtest.cn:80", "speedtest.cn"));
+        assert!(!host_matches("evil.example.com", "speedtest.cn"));
+        assert!(host_matches("speedtest.cn:29872", "speedtest.cn:29872"));
+        assert!(!host_matches("speedtest.cn:80", "speedtest.cn:29872"));
+        assert!(host_matches("[2001:db8::1]:29872", "[2001:db8::1]"));
     }
 }

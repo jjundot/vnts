@@ -12,8 +12,12 @@ pub struct ConfigFile {
     pub tcp_bind: Option<SocketAddr>,
     pub quic_bind: Option<SocketAddr>,
     pub ws_bind: Option<SocketAddr>,
+    #[serde(default = "default_allow_plain_ws")]
+    pub allow_plain_ws: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_host: Option<String>,
     pub cert: Option<PathBuf>,
     pub key: Option<PathBuf>,
     pub network: Ipv4Net,
@@ -334,13 +338,19 @@ impl Default for Ikev2Config {
         }
     }
 }
+const fn default_allow_plain_ws() -> bool {
+    true
+}
+
 impl Default for ConfigFile {
     fn default() -> Self {
         Self {
             tcp_bind: Some("[::]:29872".parse().unwrap()),
             quic_bind: Some("[::]:29872".parse().unwrap()),
             ws_bind: Some("[::]:29872".parse().unwrap()),
-            ws_path: None,
+            allow_plain_ws: true,
+            ws_path: Some(crate::server::ws_crypto::DEFAULT_WS_PATH.to_string()),
+            ws_host: None,
             cert: None,
             key: None,
             network: Ipv4Net::new_assert(Ipv4Addr::new(10, 26, 0, 0), 24),
@@ -398,6 +408,9 @@ impl ConfigFile {
     fn validate(&self) -> anyhow::Result<()> {
         if let Some(ws_path) = &self.ws_path {
             crate::server::ws_crypto::normalize_ws_path(ws_path)?;
+        }
+        if let Some(ws_host) = &self.ws_host {
+            crate::server::ws_crypto::normalize_ws_host(ws_host)?;
         }
         crate::server::reverse_proxy::ReverseProxy::validate(&self.port_mappings)?;
         for network_code in self.white_list.iter().chain(self.custom_nets.keys()) {
@@ -895,8 +908,12 @@ tcp_bind = "[::]:29872"
 quic_bind = "[::]:29872"
 # 绑定ws/wss地址，不写则不启用ws/wss服务；与tcp_bind相同时自动在同端口支持 tcp://、wss://、ws://
 ws_bind = "[::]:29872"
-# 可选：限制明文 ws:// 允许的请求路径（留空则接受任意路径；客户端默认路径为 /speed/doAnalsLoad.do）
-# ws_path = "/speed/doAnalsLoad.do"
+# 是否允许明文 ws://（含内层 AEAD 加密）接入；设为 false 时仅保留 TLS（tcp://、wss://）
+allow_plain_ws = true
+# 限制明文 ws:// 允许的请求路径（默认 /speed/doAnalsLoad.do；留空接受任意路径，不建议留空）
+ws_path = "/speed/doAnalsLoad.do"
+# 可选：限制明文 ws:// 允许的 HTTP Host 头（例如 "speedtest.cn"；留空则不限制）
+# ws_host = "speedtest.cn"
 # 默认虚拟网段
 network = "10.26.0.0/24"
 # 精确匹配的网络编码，星号按普通字符匹配
@@ -1100,6 +1117,42 @@ lease_duration = 86400
         assert!(config.white_list.is_empty());
         assert!(config.white_list_patterns.is_empty());
         assert!(config.custom_nets.is_empty());
+        assert!(config.allow_plain_ws);
+        assert!(config.ws_host.is_none());
+    }
+
+    #[test]
+    fn plain_ws_config_defaults_and_validation() {
+        let default_cfg = ConfigFile::default();
+        assert!(default_cfg.allow_plain_ws);
+        assert_eq!(
+            default_cfg.ws_path.as_deref(),
+            Some(crate::server::ws_crypto::DEFAULT_WS_PATH)
+        );
+        assert!(default_cfg.validate().is_ok());
+
+        let disabled: ConfigFile = toml::from_str(
+            r#"
+network = "10.26.0.0/24"
+lease_duration = 86400
+allow_plain_ws = false
+ws_host = "speedtest.cn"
+"#,
+        )
+        .unwrap();
+        assert!(!disabled.allow_plain_ws);
+        assert_eq!(disabled.ws_host.as_deref(), Some("speedtest.cn"));
+        assert!(disabled.validate().is_ok());
+
+        let invalid_host: ConfigFile = toml::from_str(
+            r#"
+network = "10.26.0.0/24"
+lease_duration = 86400
+ws_host = "bad host/path"
+"#,
+        )
+        .unwrap();
+        assert!(invalid_host.validate().is_err());
     }
 
     #[test]
