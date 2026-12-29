@@ -396,16 +396,20 @@ impl ControlHandler {
                                 crate::protocol::control_message::ClientType::Ikev2
                             }
                         };
+                        let remote_no_punch =
+                            peer_manager.remote_client_no_punch(&session.network_code, ip);
                         if let Some(existing) =
                             list.list.iter_mut().find(|client| client.ip == ip)
                         {
                             existing.online = true;
+                            existing.no_punch = existing.no_punch || remote_no_punch;
                         } else {
                             list.list
                                 .push(crate::protocol::control_message::ClientSimpleInfo {
                                     ip,
                                     online: true,
                                     client_type: proto_client_type,
+                                    no_punch: remote_no_punch,
                                 });
                         }
                     }

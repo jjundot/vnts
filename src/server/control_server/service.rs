@@ -1606,6 +1606,7 @@ impl ControlService {
             advertised_subnets: device.advertised_subnets,
             allow_ikev2: true,
             allow_wireguard: true,
+            no_punch: true,
             subscription: None,
             client_instance_id: Vec::new(),
         };
@@ -1649,6 +1650,7 @@ impl ControlService {
             advertised_subnets: entry.advertised_subnets,
             allow_ikev2: true,
             allow_wireguard: true,
+            no_punch: true,
             subscription: None,
             client_instance_id: Vec::new(),
         };
@@ -3897,6 +3899,7 @@ mod tests {
             advertised_subnets: Vec::new(),
             allow_ikev2: false,
             allow_wireguard: false,
+            no_punch: false,
             subscription: None,
             client_instance_id: vec![1; 32],
         }

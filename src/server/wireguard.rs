@@ -782,6 +782,7 @@ mod tests {
                     advertised_subnets: Vec::new(),
                     allow_ikev2: false,
                     allow_wireguard: false,
+                    no_punch: false,
                     subscription: None,
                     client_instance_id: Vec::new(),
                 },

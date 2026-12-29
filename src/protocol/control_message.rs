@@ -34,6 +34,7 @@ pub struct RegRequestMsg {
     pub allow_wireguard: bool,
     pub subscription: Option<SubscriptionRegistration>,
     pub client_instance_id: Vec<u8>,
+    pub no_punch: bool,
 }
 impl RegRequestMsg {
     pub const MAX_NETWORK_CODE_LEN: usize = 32;
@@ -119,6 +120,7 @@ impl RegRequestMsg {
             allow_wireguard: msg.allow_wireguard,
             subscription: msg.subscription.map(SubscriptionRegistration::from),
             client_instance_id: msg.client_instance_id,
+            no_punch: msg.no_punch,
         })
     }
     pub fn to(self) -> proto::RegRequestMsg {
@@ -149,6 +151,7 @@ impl RegRequestMsg {
             allow_wireguard: self.allow_wireguard,
             subscription: self.subscription.map(SubscriptionRegistration::to),
             client_instance_id: self.client_instance_id,
+            no_punch: self.no_punch,
         }
     }
 }
@@ -677,6 +680,7 @@ pub struct ClientSimpleInfo {
     pub ip: Ipv4Addr,
     pub online: bool,
     pub client_type: ClientType,
+    pub no_punch: bool,
 }
 impl ClientSimpleInfo {
     pub fn from(msg: proto::ClientSimpleInfo) -> anyhow::Result<Self> {
@@ -684,6 +688,7 @@ impl ClientSimpleInfo {
             ip: msg.ip.into(),
             online: msg.online,
             client_type: msg.client_type(),
+            no_punch: msg.no_punch,
         })
     }
     pub fn to(self) -> proto::ClientSimpleInfo {
@@ -691,6 +696,7 @@ impl ClientSimpleInfo {
             ip: self.ip.into(),
             online: self.online,
             client_type: self.client_type as i32,
+            no_punch: self.no_punch,
         }
     }
 }

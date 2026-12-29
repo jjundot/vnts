@@ -209,6 +209,7 @@ pub struct DeviceEntry {
     pub wireguard_public_key: Option<String>,
     pub allow_ikev2: bool,
     pub allow_wireguard: bool,
+    pub no_punch: bool,
     pub random_id: u64,
     /// Last name reported by a running VNT client. The configured name remains
     /// in `device_name` and is never overwritten by registration or ACK data.
@@ -275,6 +276,7 @@ impl DeviceEntry {
             wireguard_public_key: record.wireguard_public_key,
             allow_ikev2: false,
             allow_wireguard: false,
+            no_punch: false,
             random_id: 0,
             runtime_device_name: None,
             device_name: record.device_name,
@@ -799,6 +801,7 @@ impl NetworkState {
                     wireguard_public_key,
                     allow_ikev2: false,
                     allow_wireguard: false,
+                    no_punch: false,
                     random_id: 0,
                     runtime_device_name: None,
                     device_name,
@@ -1277,6 +1280,7 @@ impl NetworkState {
                             crate::protocol::control_message::ClientType::Wireguard
                         }
                     },
+                    no_punch: v.no_punch,
                 })
                 .collect();
             return Some(crate::protocol::control_message::ClientSimpleInfoList {
@@ -1309,6 +1313,7 @@ impl NetworkState {
                         crate::protocol::control_message::ClientType::Wireguard
                     }
                 },
+                no_punch: v.no_punch,
             })
             .collect();
         Some(crate::protocol::control_message::ClientSimpleInfoList {
@@ -1348,6 +1353,7 @@ impl NetworkState {
                         crate::protocol::control_message::ClientType::Wireguard
                     }
                 },
+                no_punch: entry.no_punch,
             })
             .collect();
         crate::protocol::control_message::ClientSimpleInfoList {
@@ -1561,6 +1567,7 @@ impl NetworkStateInner {
                 wireguard_public_key: None,
                 allow_ikev2: false,
                 allow_wireguard: false,
+                no_punch: false,
                 random_id,
                 runtime_device_name: None,
                 device_name: reg_req.name.clone(),
@@ -1643,6 +1650,7 @@ impl NetworkStateInner {
             device_entry.client_type = client_type;
             device_entry.allow_ikev2 = reg_req.allow_ikev2;
             device_entry.allow_wireguard = reg_req.allow_wireguard;
+            device_entry.no_punch = reg_req.no_punch;
             if matches!(client_type, ClientType::Vnt | ClientType::RemoteDesktop) {
                 device_entry.runtime_device_name = Some(reg_req.name.clone());
             } else {
@@ -1718,6 +1726,7 @@ impl NetworkStateInner {
                     entry.client_type = client_type;
                     entry.allow_ikev2 = reg_req.allow_ikev2;
                     entry.allow_wireguard = reg_req.allow_wireguard;
+                    entry.no_punch = reg_req.no_punch;
                     entry.latency_ms = None;
                     entry.advertised_subnets = advertised_subnets.clone();
                     entry.subnet_advertisement_active = subnet_advertisement_active;
@@ -1733,6 +1742,7 @@ impl NetworkStateInner {
                         wireguard_public_key: None,
                         allow_ikev2: reg_req.allow_ikev2,
                         allow_wireguard: reg_req.allow_wireguard,
+                        no_punch: reg_req.no_punch,
                         random_id,
                         runtime_device_name: (matches!(
                             client_type,
@@ -1788,6 +1798,7 @@ impl NetworkStateInner {
             entry.client_type = client_type;
             entry.allow_ikev2 = reg_req.allow_ikev2;
             entry.allow_wireguard = reg_req.allow_wireguard;
+            entry.no_punch = reg_req.no_punch;
             entry.latency_ms = None;
             entry.advertised_subnets = advertised_subnets.clone();
             entry.subnet_advertisement_active = subnet_advertisement_active;
@@ -1803,6 +1814,7 @@ impl NetworkStateInner {
                 wireguard_public_key: None,
                 allow_ikev2: reg_req.allow_ikev2,
                 allow_wireguard: reg_req.allow_wireguard,
+                no_punch: reg_req.no_punch,
                 random_id,
                 runtime_device_name: (matches!(
                     client_type,
@@ -2096,6 +2108,7 @@ mod tests {
             advertised_subnets: Vec::new(),
             allow_ikev2: false,
             allow_wireguard: false,
+            no_punch: false,
             subscription: None,
             client_instance_id: Vec::new(),
         }
@@ -2381,5 +2394,50 @@ mod tests {
             state.device_map.get(&static_id).unwrap().ip,
             Some(Ipv4Addr::new(10, 26, 0, 3))
         );
+    }
+
+    #[tokio::test]
+    async fn no_punch_flag_is_stored_and_broadcast_in_client_simple_list() {
+        let net = "10.26.0.0/24".parse::<Ipv4Net>().unwrap();
+        let gateway = Ipv4Addr::new(10, 26, 0, 1);
+        let state = NetworkState::new_from_db(
+            "no-punch-net".to_string(),
+            net,
+            gateway,
+            Duration::from_secs(60),
+        )
+        .await;
+        let (tx_a, _rx_a) = tokio::sync::mpsc::channel(4);
+        let (tx_b, _rx_b) = tokio::sync::mpsc::channel(4);
+
+        let mut req_a = request(Ipv4Addr::new(10, 26, 0, 2), false);
+        req_a.no_punch = true;
+        state.allocate_ip_and_get_entry(req_a, 1, tx_a).unwrap();
+
+        let req_b = request(Ipv4Addr::new(10, 26, 0, 3), false);
+        state.allocate_ip_and_get_entry(req_b, 2, tx_b).unwrap();
+
+        let list_for_b = state.full_client_simple_list(Ipv4Addr::new(10, 26, 0, 3), false, false);
+        let peer_a = list_for_b
+            .list
+            .iter()
+            .find(|c| c.ip == Ipv4Addr::new(10, 26, 0, 2))
+            .expect("peer A visible to B");
+        assert!(peer_a.online);
+        assert!(peer_a.no_punch);
+
+        // Wire round-trip preserves no_punch while old clients without tag 4 default to false.
+        let encoded = list_for_b.encode();
+        let decoded =
+            crate::protocol::control_message::ClientSimpleInfoList::from_slice(&encoded).unwrap();
+        assert!(decoded.list[0].no_punch);
+
+        let list_for_a = state.full_client_simple_list(Ipv4Addr::new(10, 26, 0, 2), false, false);
+        let peer_b = list_for_a
+            .list
+            .iter()
+            .find(|c| c.ip == Ipv4Addr::new(10, 26, 0, 3))
+            .expect("peer B visible to A");
+        assert!(!peer_b.no_punch);
     }
 }

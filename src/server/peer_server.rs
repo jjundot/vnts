@@ -507,6 +507,7 @@ pub struct IpRouteInfo {
     pub client_latency_ms: u32,
     pub advertised_subnets: Vec<ipnet::Ipv4Net>,
     pub client_type: crate::server::control_server::db::ClientType,
+    pub no_punch: bool,
     pub identity: Option<crate::protocol::rpc_message::ClientInfo>,
 }
 
@@ -1925,6 +1926,7 @@ impl PeerServerManager {
                     client_latency_ms: client.latency_ms,
                     advertised_subnets,
                     client_type,
+                    no_punch: client.no_punch,
                     identity: (!client.device_id.is_empty()).then_some({
                         crate::protocol::rpc_message::ClientInfo {
                             id: client.device_id,
@@ -1949,6 +1951,7 @@ impl PeerServerManager {
                             existing.client_latency_ms = client.latency_ms;
                             existing.advertised_subnets = route_info.advertised_subnets.clone();
                             existing.client_type = route_info.client_type;
+                            existing.no_punch = route_info.no_punch;
                             existing.identity = route_info.identity.clone();
                         } else {
                             routes.push(route_info.clone());
@@ -2093,6 +2096,9 @@ impl PeerServerManager {
                                 }
                                 _ => crate::protocol::server_message::ClientType::Vnt as i32,
                             },
+                            no_punch: state
+                                .get_device_entry_by_ip(ip)
+                                .is_some_and(|device| device.no_punch),
                         }
                         })
                         .collect();
@@ -2346,6 +2352,19 @@ impl PeerServerManager {
             .filter(|route| route.peer_info.is_connected())
             .min_by_key(|route| route.total_latency())
             .map(|route| route.client_type)
+    }
+
+    pub fn remote_client_no_punch(&self, network_code: &str, ip: Ipv4Addr) -> bool {
+        self.ip_to_routes
+            .get(network_code)
+            .and_then(|ips| {
+                ips.get(&ip).map(|routes| {
+                    routes
+                        .iter()
+                        .any(|route| route.peer_info.is_connected() && route.no_punch)
+                })
+            })
+            .unwrap_or(false)
     }
 
     fn remote_address_owned_by(
@@ -2960,6 +2979,7 @@ mod tests {
                     client_latency_ms: 1,
                     advertised_subnets: Vec::new(),
                     client_type: crate::server::control_server::db::ClientType::Vnt,
+                    no_punch: false,
                     identity: Some(crate::protocol::rpc_message::ClientInfo {
                         id: "exit-1".into(),
                         name: "Exit Gateway".into(),
@@ -2976,6 +2996,7 @@ mod tests {
                     client_latency_ms: 1,
                     advertised_subnets: Vec::new(),
                     client_type: crate::server::control_server::db::ClientType::Vnt,
+                    no_punch: false,
                     identity: Some(crate::protocol::rpc_message::ClientInfo {
                         id: "exit-1".into(),
                         name: "Exit Gateway".into(),
@@ -3053,6 +3074,7 @@ mod tests {
                     client_latency_ms: 10,
                     advertised_subnets: Vec::new(),
                     client_type: crate::server::control_server::db::ClientType::Vnt,
+                    no_punch: false,
                 },
                 IpRouteInfo {
                     identity: None,
@@ -3060,6 +3082,7 @@ mod tests {
                     client_latency_ms: 20,
                     advertised_subnets: Vec::new(),
                     client_type: crate::server::control_server::db::ClientType::Vnt,
+                    no_punch: false,
                 },
             ],
         );
@@ -3086,6 +3109,7 @@ mod tests {
                 client_latency_ms: 10,
                 advertised_subnets: Vec::new(),
                 client_type: crate::server::control_server::db::ClientType::Vnt,
+                no_punch: false,
             }],
         );
         manager.ip_to_routes.insert("net-a".to_string(), routes);
@@ -3122,6 +3146,7 @@ mod tests {
                     advertised_subnets: Vec::new(),
                     allow_ikev2: false,
                     allow_wireguard: false,
+                    no_punch: false,
                     subscription: None,
                     client_instance_id: Vec::new(),
                 },
@@ -3227,6 +3252,7 @@ mod tests {
                             latency_ms: 10,
                             advertised_subnets: Vec::new(),
                             client_type: crate::protocol::server_message::ClientType::Ikev2 as i32,
+                            no_punch: true,
                         }],
                     }],
                 },
@@ -3271,6 +3297,7 @@ mod tests {
                     latency_ms: 10,
                     advertised_subnets: Vec::new(),
                     client_type: crate::protocol::server_message::ClientType::RemoteDesktop as i32,
+                    no_punch: false,
                 }],
             }],
         };
@@ -3317,6 +3344,7 @@ mod tests {
             advertised_subnets: Vec::new(),
             allow_ikev2: false,
             allow_wireguard: false,
+            no_punch: false,
             subscription: None,
             client_instance_id: Vec::new(),
         };
@@ -3389,6 +3417,7 @@ mod tests {
                     advertised_subnets: Vec::new(),
                     allow_ikev2: false,
                     allow_wireguard: false,
+                    no_punch: false,
                     subscription: None,
                     client_instance_id: Vec::new(),
                 },
@@ -3507,6 +3536,7 @@ mod tests {
                     advertised_subnets: Vec::new(),
                     allow_wireguard: false,
                     allow_ikev2: false,
+                    no_punch: false,
                     subscription: None,
                     client_instance_id: Vec::new(),
                 },
@@ -3657,6 +3687,7 @@ mod tests {
                     advertised_subnets: Vec::new(),
                     allow_wireguard: false,
                     allow_ikev2: false,
+                    no_punch: false,
                     subscription: None,
                     client_instance_id: Vec::new(),
                 },
