@@ -102,7 +102,7 @@ onMounted(load)
               autocomplete="url"
               placeholder="tcp://vpn.example.com:29872"
             />
-            <p class="endpoint-note"><Info :size="15" />填写完整协议地址，例如 <code>tcp://</code>、<code>quic://</code> 或 <code>wss://</code>。</p>
+            <p class="endpoint-note"><Info :size="15" />填写完整协议地址，例如 <code>tcp://</code>、<code>quic://</code>、<code>wss://</code> 或 <code>ws://</code>。</p>
           </div>
 
           <div class="form-panel">

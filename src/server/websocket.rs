@@ -1,6 +1,8 @@
 use crate::server::control_server::handler::ControlHandler;
 use crate::server::control_server::service::ControlService;
+use crate::server::ws_crypto::{FrameCipher, WS_HANDSHAKE_TIMEOUT, WsServerCrypto};
 use anyhow::{Context, bail};
+use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -15,12 +17,15 @@ pub struct WebSocketConfig {
     pub addr: SocketAddr,
     pub certs: Vec<CertificateDer<'static>>,
     pub key: PrivateKeyDer<'static>,
+    pub ws_path: Option<String>,
 }
 
 pub async fn listen(
     ws_config: WebSocketConfig,
     control_service: ControlService,
 ) -> anyhow::Result<()> {
+    let ws_crypto = WsServerCrypto::new(ws_config.certs.clone(), &ws_config.key)?;
+    let ws_path = ws_config.ws_path.map(Arc::<str>::from);
     let certs = ws_config.certs;
     let key = ws_config.key;
 
@@ -34,10 +39,13 @@ pub async fn listen(
     let listener = TcpListener::from_std(crate::utils::net::bind_tcp_listener(ws_config.addr)?)
         .context(format!("tcp bind error:{}", ws_config.addr))?;
 
-    log::info!("WebSocket listening on: {} (TLS)", ws_config.addr,);
+    log::info!(
+        "WebSocket listening on: {} (WSS + encrypted plain WS)",
+        ws_config.addr,
+    );
 
     tokio::spawn(async move {
-        ws_accept(tls_acceptor, listener, control_service).await;
+        ws_accept(tls_acceptor, ws_crypto, ws_path, listener, control_service).await;
     });
 
     Ok(())
@@ -45,6 +53,8 @@ pub async fn listen(
 
 async fn ws_accept(
     tls_acceptor: TlsAcceptor,
+    ws_crypto: WsServerCrypto,
+    ws_path: Option<Arc<str>>,
     listener: TcpListener,
     control_service: ControlService,
 ) {
@@ -60,26 +70,70 @@ async fn ws_accept(
         log::info!("accept websocket connection: {peer_addr}");
 
         let tls_acceptor = tls_acceptor.clone();
+        let ws_crypto = ws_crypto.clone();
+        let ws_path = ws_path.clone();
         let control_service = control_service.clone();
         if let Err(e) = stream.set_nodelay(true) {
             log::debug!("set_nodelay error: {e:?}");
         }
         tokio::spawn(async move {
-            let result = match tls_acceptor.accept(stream).await {
-                Ok(tls_stream) => {
-                    log::info!("accept wss: {peer_addr}");
-                    match accept_async(tls_stream).await {
-                        Ok(ws_stream) => {
-                            ws_stream_handle(peer_addr, ws_stream, control_service).await
-                        }
-                        Err(e) => {
-                            log::error!("websocket handshake error: {e}, peer_addr={peer_addr}");
-                            Ok(())
+            let mut first = [0u8; 1];
+            let peeked = match tokio::time::timeout(Duration::from_secs(5), stream.peek(&mut first))
+                .await
+            {
+                Ok(Ok(1)) => first[0],
+                _ => return,
+            };
+
+            let result = match peeked {
+                0x16 => match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tls_acceptor.accept(stream),
+                )
+                .await
+                {
+                    Ok(Ok(tls_stream)) => {
+                        log::info!("accept wss: {peer_addr}");
+                        match tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, accept_async(tls_stream))
+                            .await
+                        {
+                            Ok(Ok(ws_stream)) => {
+                                ws_stream_handle(peer_addr, ws_stream, control_service, None).await
+                            }
+                            Ok(Err(e)) => {
+                                log::error!("websocket handshake error: {e}, peer_addr={peer_addr}");
+                                Ok(())
+                            }
+                            Err(_) => {
+                                log::error!("websocket handshake timeout, peer_addr={peer_addr}");
+                                Ok(())
+                            }
                         }
                     }
+                    Ok(Err(e)) => {
+                        log::error!("tls accept error: {e}, peer_addr={peer_addr}");
+                        Ok(())
+                    }
+                    Err(_) => {
+                        log::error!("tls accept timeout, peer_addr={peer_addr}");
+                        Ok(())
+                    }
+                },
+                b'G' => {
+                    log::info!("accept ws: {peer_addr}");
+                    crate::server::tcp_websocket::handle_plain_websocket(
+                        peer_addr,
+                        stream,
+                        ws_crypto,
+                        ws_path.as_deref(),
+                        control_service,
+                    )
+                    .await
                 }
-                Err(e) => {
-                    log::error!("tls accept error: {e}, peer_addr={peer_addr}");
+                other => {
+                    log::debug!(
+                        "rejecting unknown websocket first byte 0x{other:02x}, peer_addr={peer_addr}"
+                    );
                     Ok(())
                 }
             };
@@ -95,36 +149,62 @@ pub async fn ws_stream_handle<S>(
     addr: SocketAddr,
     mut ws_stream: WebSocketStream<S>,
     control_service: ControlService,
+    cipher: Option<(FrameCipher, FrameCipher)>,
 ) -> anyhow::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let (mut send_cipher, mut recv_cipher) = match cipher {
+        Some((send, recv)) => (Some(send), Some(recv)),
+        None => (None, None),
+    };
+
     let first = tokio::time::timeout(Duration::from_secs(5), ws_stream.next()).await;
     let Ok(first) = first else {
-        bail!("quic framed read timed out");
+        bail!("websocket framed read timed out");
     };
     let Some(first) = first else {
         bail!("websocket connection closed before receiving first message");
     };
     let first_msg = first?;
 
-    let buf = match first_msg {
+    let raw_buf = match first_msg {
         Message::Binary(data) => data,
         Message::Close(_) => bail!("received close frame as first message"),
         _ => bail!("unexpected first message type"),
     };
+    let buf = match &mut recv_cipher {
+        Some(cipher) => cipher.decrypt_bytes(raw_buf)?,
+        None => raw_buf,
+    };
 
     if let Some(token) = crate::protocol::reverse_proxy::read_attach(&buf) {
         let (send, recv) = ws_stream.split();
-        let send = send
-            .with(|bytes| std::future::ready(Ok::<_, tungstenite::Error>(Message::Binary(bytes))));
-        let recv = recv.filter_map(|item| {
-            std::future::ready(match item {
-                Ok(Message::Binary(bytes)) => Some(Ok(bytes)),
+        let send = send.with(move |bytes: Bytes| {
+            let result = match &mut send_cipher {
+                Some(cipher) => cipher
+                    .encrypt(&bytes)
+                    .map(Message::Binary)
+                    .map_err(|e| tungstenite::Error::Io(std::io::Error::other(e))),
+                None => Ok(Message::Binary(bytes)),
+            };
+            std::future::ready(result)
+        });
+        let recv = recv.filter_map(move |item| {
+            let result = match item {
+                Ok(Message::Binary(bytes)) => match &mut recv_cipher {
+                    Some(cipher) => Some(
+                        cipher
+                            .decrypt_bytes(bytes)
+                            .map_err(|e| tungstenite::Error::Io(std::io::Error::other(e))),
+                    ),
+                    None => Some(Ok(bytes)),
+                },
                 Ok(Message::Close(_)) => Some(Err(tungstenite::Error::ConnectionClosed)),
                 Ok(_) => None,
                 Err(error) => Some(Err(error)),
-            })
+            };
+            std::future::ready(result)
         });
         return control_service.reverse_proxy.attach(token, send, recv);
     }
@@ -140,7 +220,17 @@ where
         loop {
             tokio::select! {
                 Some(data) = out_receiver.recv() => {
-                    if let Err(e) = ws_stream.feed(Message::Binary(data)).await {
+                    let wire = match &mut send_cipher {
+                        Some(cipher) => match cipher.encrypt(&data) {
+                            Ok(encrypted) => encrypted,
+                            Err(e) => {
+                                log::warn!("websocket encrypt error: {},addr={addr}", e);
+                                break;
+                            }
+                        },
+                        None => data,
+                    };
+                    if let Err(e) = ws_stream.feed(Message::Binary(wire)).await {
                         log::warn!("websocket send error: {},addr={addr}", e);
                         break;
                     }
@@ -148,7 +238,18 @@ where
                     for _ in 1..32 {
                         match out_receiver.try_recv() {
                             Ok(next) => {
-                                if let Err(e) = ws_stream.feed(Message::Binary(next)).await {
+                                let wire = match &mut send_cipher {
+                                    Some(cipher) => match cipher.encrypt(&next) {
+                                        Ok(encrypted) => encrypted,
+                                        Err(e) => {
+                                            log::warn!("websocket encrypt error: {},addr={addr}", e);
+                                            send_failed = true;
+                                            break;
+                                        }
+                                    },
+                                    None => next,
+                                };
+                                if let Err(e) = ws_stream.feed(Message::Binary(wire)).await {
                                     log::warn!("websocket send error: {},addr={addr}", e);
                                     send_failed = true;
                                     break;
@@ -171,7 +272,17 @@ where
                         Ok(msg) => {
                             match msg {
                                 Message::Binary(data) => {
-                                    if let Err(_closed) = in_sender.send(data.into()).await {
+                                    let plain = match &mut recv_cipher {
+                                        Some(cipher) => match cipher.decrypt_bytes(data) {
+                                            Ok(decrypted) => decrypted,
+                                            Err(e) => {
+                                                log::warn!("websocket decrypt error: {},addr={addr}", e);
+                                                break;
+                                            }
+                                        },
+                                        None => data,
+                                    };
+                                    if let Err(_closed) = in_sender.send(plain.into()).await {
                                         break;
                                     }
                                 }

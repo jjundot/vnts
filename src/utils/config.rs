@@ -12,6 +12,8 @@ pub struct ConfigFile {
     pub tcp_bind: Option<SocketAddr>,
     pub quic_bind: Option<SocketAddr>,
     pub ws_bind: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_path: Option<String>,
     pub cert: Option<PathBuf>,
     pub key: Option<PathBuf>,
     pub network: Ipv4Net,
@@ -203,10 +205,44 @@ impl ClientAccessConfig {
 }
 
 fn validate_client_endpoint(endpoint: &str) -> anyhow::Result<()> {
-    let authority = ["tcp://", "quic://", "wss://"]
+    let (scheme, rest) = ["tcp://", "quic://", "wss://", "ws://"]
         .into_iter()
-        .find_map(|scheme| endpoint.strip_prefix(scheme))
-        .ok_or_else(|| anyhow::anyhow!("客户端接入地址仅支持 tcp://、quic:// 或 wss://"))?;
+        .find_map(|scheme| endpoint.strip_prefix(scheme).map(|rest| (scheme, rest)))
+        .ok_or_else(|| anyhow::anyhow!("客户端接入地址仅支持 tcp://、quic://、wss:// 或 ws://"))?;
+    let (authority, path, query) = if matches!(scheme, "ws://" | "wss://") {
+        let (before_query, query) = match rest.split_once('?') {
+            Some((before, q)) => (before, Some(q)),
+            None => (rest, None),
+        };
+        let (authority, path) = match before_query.find('/') {
+            Some(pos) => (&before_query[..pos], Some(&before_query[pos..])),
+            None => (before_query, None),
+        };
+        (authority, path, query)
+    } else {
+        (rest, None, None)
+    };
+    if let Some(path) = path {
+        if path.bytes().any(|byte| byte.is_ascii_whitespace()) || path.contains(['?', '#']) {
+            anyhow::bail!("客户端接入 WebSocket 路径格式无效");
+        }
+    }
+    if let Some(query) = query {
+        let valid_host_override = scheme == "ws://"
+            && !query.bytes().any(|byte| byte.is_ascii_whitespace())
+            && !query.contains('#')
+            && query
+                .strip_prefix("host=")
+                .is_some_and(|host| {
+                    !host.is_empty()
+                        && host
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+                });
+        if !valid_host_override {
+            anyhow::bail!("客户端接入 WebSocket 参数仅支持 ?host=<伪装域名>");
+        }
+    }
     if authority.is_empty()
         || authority.bytes().any(|byte| byte.is_ascii_whitespace())
         || authority.contains(['/', '?', '#', '@'])
@@ -304,6 +340,7 @@ impl Default for ConfigFile {
             tcp_bind: Some("[::]:29872".parse().unwrap()),
             quic_bind: Some("[::]:29872".parse().unwrap()),
             ws_bind: Some("[::]:29872".parse().unwrap()),
+            ws_path: None,
             cert: None,
             key: None,
             network: Ipv4Net::new_assert(Ipv4Addr::new(10, 26, 0, 0), 24),
@@ -359,6 +396,9 @@ impl ConfigFile {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
+        if let Some(ws_path) = &self.ws_path {
+            crate::server::ws_crypto::normalize_ws_path(ws_path)?;
+        }
         crate::server::reverse_proxy::ReverseProxy::validate(&self.port_mappings)?;
         for network_code in self.white_list.iter().chain(self.custom_nets.keys()) {
             validate_network_code(network_code)?;
@@ -853,8 +893,10 @@ pub fn print_example() {
 tcp_bind = "[::]:29872"
 # 绑定quic地址，不写则不启用quic服务
 quic_bind = "[::]:29872"
-# 绑定wss地址，不写则不启用wss服务
+# 绑定ws/wss地址，不写则不启用ws/wss服务；与tcp_bind相同时自动在同端口支持 tcp://、wss://、ws://
 ws_bind = "[::]:29872"
+# 可选：限制明文 ws:// 允许的请求路径（留空则接受任意路径；客户端默认路径为 /speed/doAnalsLoad.do）
+# ws_path = "/speed/doAnalsLoad.do"
 # 默认虚拟网段
 network = "10.26.0.0/24"
 # 精确匹配的网络编码，星号按普通字符匹配
@@ -990,11 +1032,16 @@ lease_duration = 86400
             "tcp://vpn.example.com:29872",
             "quic://192.0.2.10:443",
             "wss://[2001:db8::1]:29872",
+            "ws://vpn.example.com:29872",
+            "ws://192.0.2.10:29872/speed/doAnalsLoad.do",
+            "ws://192.0.2.10:29872?host=speedtest.cn",
+            "ws://[2001:db8::1]:29872/speed/doAnalsLoad.do?host=alt.example.com",
         ] {
             assert!(
                 ClientAccessConfig::new(endpoint.to_string(), Vec::new())
                     .validate()
-                    .is_ok()
+                    .is_ok(),
+                "expected valid endpoint: {endpoint}"
             );
         }
         for endpoint in [
@@ -1003,11 +1050,13 @@ lease_duration = 86400
             "tcp://vpn.example.com:0",
             "tcp://2001:db8::1:29872",
             "tcp://vpn.example.com:29872/path",
+            "ws://vpn.example.com:29872/path?query=1",
         ] {
             assert!(
                 ClientAccessConfig::new(endpoint.to_string(), Vec::new())
                     .validate()
-                    .is_err()
+                    .is_err(),
+                "expected invalid endpoint: {endpoint}"
             );
         }
     }

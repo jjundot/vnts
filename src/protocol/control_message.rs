@@ -652,6 +652,14 @@ impl ResponseMessage {
         }
         .encode_bytes_mut()
     }
+
+    #[cfg(test)]
+    pub fn is_reg_response(buf: &[u8]) -> bool {
+        proto::ResponseMessage::decode(buf)
+            .ok()
+            .and_then(|msg| msg.response_payload)
+            .is_some_and(|payload| matches!(payload, ResponsePayload::Reg(_)))
+    }
 }
 
 pub struct SelectiveBroadcast {

@@ -10,6 +10,7 @@ pub mod quic;
 pub mod tcp;
 pub mod tcp_websocket;
 pub mod websocket;
+pub mod ws_crypto;
 
 use crate::server::control_server::service::ControlService;
 use crate::server::quic::QuicConfig;
@@ -28,6 +29,7 @@ pub struct TurnConfig {
     pub tcp_bind: Option<SocketAddr>,
     pub quic_bind: Option<SocketAddr>,
     pub ws_bind: Option<SocketAddr>,
+    pub ws_path: Option<String>,
     pub cert: Option<PathBuf>,
     pub key: Option<PathBuf>,
 }
@@ -50,7 +52,7 @@ pub async fn turn_server_start(
             certificate_fingerprint = Some(hex::encode(calculated_hash));
         }
     }
-    // TCP 和 WS 绑定同一地址时，使用混合监听自动检测协议
+    // TCP 和 WS 绑定同一地址时，使用混合监听自动检测协议（tcp://、wss://、ws://）
     if config.tcp_bind == config.ws_bind {
         if let Some(addr) = config.tcp_bind {
             tcp_websocket::listen(
@@ -58,6 +60,7 @@ pub async fn turn_server_start(
                     addr,
                     certs: certs.clone(),
                     key: key.clone_key(),
+                    ws_path: config.ws_path.clone(),
                 },
                 control_service.clone(),
             )
@@ -81,6 +84,7 @@ pub async fn turn_server_start(
                     addr: ws_bind,
                     certs: certs.clone(),
                     key: key.clone_key(),
+                    ws_path: config.ws_path.clone(),
                 },
                 control_service.clone(),
             )
